@@ -1334,12 +1334,16 @@ enum Logic {
     }
 
     // MARK: 车辆电源状态（1.30）
+    //
+    // 1.76：这是电车，没有发动机 / 怠速 / 转速。
+    // `eng` 位（vst 0x10）实际含义是「车辆已启动（READY）/ 高压上电」。
+    // 文案沿用用户熟悉的「已启动 / 熄火」两个词，含义等同「上电 / 下电」。
 
-    /// 熄火
+    /// 熄火（下电）
     static let VS_OFF = 0
-    /// ACC 通电（钥匙拧到 ACC，发动机没转）
+    /// ACC 通电（钥匙拧到 ACC，车辆未启动）
     static let VS_ACC = 1
-    /// 发动机已启动 / 原地怠速
+    /// 车辆已启动（READY，EV 无发动机）
     static let VS_ENGINE = 2
     /// 行驶中
     static let VS_RUNNING = 3
@@ -1347,7 +1351,7 @@ enum Logic {
     /// 车辆当前是「熄火 / ACC 通电 / 已启动 / 行驶中」哪一档。
     ///
     /// 判定顺序不能反：行驶时 ACC 与启动位一定都是 1，
-    /// 先看车速才能把「行驶」和「原地怠速」分开。
+    /// 先看车速才能把「行驶」和「原地停着但已启动」分开。
     /// 与安卓 `Logic.vehicleState` 同语义，供双端共用向量测试。
     static func vehicleState(speedKph: Int, acc: Bool, eng: Bool) -> Int {
         if speedKph > 0 { return VS_RUNNING }
@@ -2661,7 +2665,7 @@ final class Notify: NSObject {
     /// 车门 / 锁车 / 启动的状态变化（1.64）。
     ///
     /// 与自动锁车 / 围栏那些「动作结果」不同，这里是**车辆自己变了**：
-    /// 有人拉开车门、车自己上锁、发动机被启动…… 原版 `SendTcpStatus.checkStatus`
+    /// 有人拉开车门、车自己上锁、车辆被启动…… 原版 `SendTcpStatus.checkStatus`
     /// 对比 `lockst/eng/trunk/dorst/...` 就是干这个的。
     /// 每条用独立 id，连续变化（开门 → 关门）不会被上一条覆盖。
     /// - Parameter sound: 只给真正需要人注意的变化出声（开门 / 启动）；上锁、关好、熄火静音。
@@ -3206,7 +3210,7 @@ final class CarAPI {
 
     /// 启动 / 熄火共用：body 必须带 tid + starttime。
     /// 启动的回包会多一个 `rspcode:203105`，那只是「结果去 203105 查」的提示，
-    /// 真正成没成只能看 `vst` 的 ACC/发动机位，别拿 status=S 当成功。
+    /// 真正成没成只能看 `vst` 的 ACC / 启动（READY）位，别拿 status=S 当成功。
     private func engineCmd(_ code: String) throws -> Resp {
         return try send(code, bodyJson: JB.o([("tid", .s(tid)), ("starttime", .s("0"))]))
     }
@@ -3378,7 +3382,8 @@ final class CarAPI {
         c.mileage = (o["mileage"] as? String) ?? ""
         c.tdt = parseLong((o["tdt"] as? String) ?? "", 0)
         c.sdt = parseLong((o["sdt"] as? String) ?? "", 0)
-        // 1.64：方向角 / 车机信号格（原版语言包：dir 0~359，gsmol 1~4 差/中/良/好，0 无信号）
+        // 1.64：方向角 / 车机网络状态（原版 comm_ext.js：dir 0~359；
+        // gsmol 不是信号格：1 = 在线，2 = 在线但到期，0 = 离线）
         c.dir = Int(num(o["dir"]) ?? -1)
         c.gsmol = Int(num(o["gsmol"]) ?? -1)
         finish(&c, fetchedAt)
@@ -3436,8 +3441,8 @@ final class CarAPI {
         c.moving = c.speedKph > 0
         c.reportedAt = c.tdt > 0 ? c.tdt * 1000 : fetchedAt
         c.fetchedAt = fetchedAt
-        // 信号格只认 0~4，超范围的当「没给」，不硬画
-        if c.gsmol < 0 || c.gsmol > 4 { c.gsmol = -1 }
+        // 1.70：gsmol 只认 0~2（1 在线 / 2 在线但到期 / 0 离线），其余当「没给」，不硬画
+        if c.gsmol < 0 || c.gsmol > 2 { c.gsmol = -1 }
         if c.dir < 0 || c.dir >= 360 { c.dir = -1 }
     }
 
@@ -3462,7 +3467,7 @@ final class CarAPI {
 
     /// vst 状态字节取某一位。第 3 个字节（索引 2）是状态字节：
     ///
-    ///     0x08 ACC 通电   0x10 发动机启动   0x20 已设防（已锁）
+    ///     0x08 ACC 通电   0x10 车辆启动（READY）   0x20 已设防（已锁）
     ///
     /// 三个实测样本互相印证：停车未锁 `000001C0`（b[2]=0x01，三位全 0）、
     /// 停车已锁 `000021C0`（b[2]=0x21，只有 0x20）、
@@ -3502,7 +3507,7 @@ final class CarAPI {
         var armed = false
         /// 1.30：vst 第 3 字节 0x08 位 = ACC 通电
         var acc = false
-        /// 1.30：vst 第 3 字节 0x10 位 = 发动机已启动
+        /// 1.30：vst 第 3 字节 0x10 位 = 车辆已启动（READY）
         var eng = false
         /// 1.63：云端 vst 第 1 字节低 4 位 = 车门位（0 = 全关，非 0 = 有门开着）。
         /// 车机不区分单门 —— 开任意一门就是"全车车门打开"，客户端同样只做布尔。
@@ -3510,7 +3515,7 @@ final class CarAPI {
         var doorOpen = false
         /// 1.64：`lloc.dir` 行驶方向角（0~359°），-1 = 平台没给
         var dir = -1
-        /// 1.64：`lloc.gsmol` 车机网络信号 1~4（差/中/良/好），0 = 无信号，-1 = 平台没给
+        /// 1.70：`lloc.gsmol` 车机网络状态（不是信号格数）：1 = 在线，2 = 在线但到期，0 = 离线
         var gsmol = -1
         var fetchedAt: Int64 = 0
     }
@@ -4999,7 +5004,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1134a"
+    static let buildTag = "b1142a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -5105,6 +5110,26 @@ final class AutoEngine: NSObject, ObservableObject {
     private var placeReloadWork: DispatchWorkItem?
     /// 是否已经拿到过有效状态字（决定文案用灰还是上色）
     @Published var vehStateShown = false
+    /// 1.76：这台是电车，没有发动机 / 怠速；车机 `vst` 的 0x10 位是「车辆已启动（READY）」位。
+    /// 1.75：车辆没启动 / 云端旧缓存一律把显示车速归 0，
+    /// 界面车速大字、方向、地图页、日记都读它，别再直接读 `car.speedKph`。
+    @Published private(set) var liveSpeedKph = 0
+
+    /// 1.71/1.76：车辆已启动（READY）/ 行驶中。车机在这个阶段会把「设防位」清 0
+    /// （实测行驶 vst=000018A0，0x20 为 0），但这**不代表车门没锁** ——
+    /// 车已经行车自动落锁。界面与提醒都按「已锁车」处理，别把未锁车挂在开车时。
+    var driveRunning: Bool {
+        return vehStateShown && (vehStateText == "已启动" || vehStateText == "行驶中")
+    }
+
+    /// 1.72：行驶中是否被手动解开了锁。行驶时车机设防位恒为 0，分不出锁没锁，
+    /// 只能靠本机刚执行成功的开/锁指令记一笔；熄火或下次启动自动恢复「已锁」。
+    @Published var driveUnlocked = false
+
+    /// 1.72：行驶中最终该显示的锁态（true = 已锁车）
+    var driveLocked: Bool {
+        return driveRunning && !driveUnlocked
+    }
     /// 自动刷新状态开关（1.30，界面绑定）。只在前台跑，进后台自动停。
     @Published var autoRefreshEnabled = true
     /// 1.46：状态长连接开关（持久化到 Store，默认开）
@@ -5551,6 +5576,10 @@ final class AutoEngine: NSObject, ObservableObject {
         connected = false
         armedKnown = false
         armed = false
+        vehStateText = "—"
+        vehStateShown = false
+        driveUnlocked = false
+        liveSpeedKph = 0
         rssi = -127
         rssiSmooth = -127
         lastRssiValue = -127
@@ -6166,7 +6195,7 @@ final class AutoEngine: NSObject, ObservableObject {
         }
     }
 
-    /// 启动 / 熄火下完之后盯 `vst`，看到 ACC/发动机位真的变了才算成功。
+    /// 启动 / 熄火下完之后盯 `vst`，看到 ACC / 启动（READY）位真的变了才算成功。
     ///
     /// 实测延迟：熄火 10 秒内、启动 12 秒内（车机通电时每 46 秒上报一次，
     /// 指令是即时走通道的，不用等整轮上报）。所以每 3 秒读一次、最多 30 秒足够。
@@ -6178,7 +6207,7 @@ final class AutoEngine: NSObject, ObservableObject {
                     self.acting = false
                     self.engineBusy = ""
                     self.log("✓ \(start ? "启动" : "熄火")成功（vst=" + c.vst + "）")
-                    self.noteEngineResult(start ? "✓ 启动成功 · 车已在怠速" : "✓ 熄火成功 · 车已熄火")
+                    self.noteEngineResult(start ? "✓ 启动成功 · 车辆已启动" : "✓ 熄火成功 · 车辆已下电")
                     return
                 }
             }
@@ -6230,7 +6259,8 @@ final class AutoEngine: NSObject, ObservableObject {
         guard running, store.autoUnlock, store.connectUnlock,
               store.chMode != Logic.MODE_NET else { return }
         guard CarAPI.nowMs() >= store.washUntil else { return }
-        guard !acting, !ble.busy, !st.moving, !(car?.moving ?? false) else { return }
+        // 1.75/1.76：车辆已启动（READY）/ 行驶中不自动开锁（云端 moving 可能是旧值，用本地车况兜底）
+        guard !acting, !ble.busy, !st.moving, !(car?.moving ?? false), !driveRunning else { return }
         guard !st.unlockedThisVisit else { return }
         // 已经知道车是开着的，就不要再发一条（幂等，但没必要）
         if armedKnown, !armed { return }
@@ -6413,12 +6443,15 @@ final class AutoEngine: NSObject, ObservableObject {
 
         // 1.68：自动刚把车开/锁好（5 秒内），用户又点了同一个方向 →
         // 车机正忙会回 38，界面变成红字「两条通道都没成功」。这里直接按已达成处理。
-        if armedKnown, armed == !unlock {
+        // 1.72：启动/行驶中车机设防位恒为 0，不能用它去重 —— 手动点了就照发。
+        if armedKnown, armed == !unlock, !driveRunning {
             let cmdAt = unlock ? lastUnlockAt : lastLockAt
             let dt = now - cmdAt
             if cmdAt > 0 && dt >= 0 && dt < 5000 {
                 log("· 手动\(name)：\(dt)ms 前刚成功执行过一次 → 已是目标状态，不重复下发")
                 lastResult = "已经\(unlock ? "解锁" : "锁车")了"
+                // 1.74/1.75：这一段只在非行驶态进入，不能动 driveUnlocked
+                // （停车时的开锁不代表行驶中也未锁）
                 Haptic.ok()
                 return
             }
@@ -6831,6 +6864,8 @@ final class AutoEngine: NSObject, ObservableObject {
         let now = CarAPI.nowMs()
         armed = !unlock
         armedKnown = true
+        // 1.74：同 markDone —— 停车阶段自动开的锁不带进行驶态
+        driveUnlocked = unlock ? driveRunning : false
         if unlock {
             lastUnlockAt = now
             busy38Retries = 0
@@ -7159,6 +7194,10 @@ final class AutoEngine: NSObject, ObservableObject {
 
     private func markDone(unlock: Bool, channel: Int) {
         let now = CarAPI.nowMs()
+        // 1.74：只有「启动 / 行驶阶段里」成功的开锁才记成行驶中未锁。
+        // 以前熄火停车时「连上即开」自动开锁也会写 true，接着启动行驶就一直是
+        // 未锁车（车其实已行车自动落锁）—— 用户反馈的根源。锁车成功一律清掉。
+        driveUnlocked = unlock ? driveRunning : false
         let wasAutoLock = !pendingManual && !unlock
         let elapsed = actionT0 > 0 ? now - actionT0 : 0
         lastActionUnlock = unlock
@@ -7779,9 +7818,11 @@ final class AutoEngine: NSObject, ObservableObject {
         // 只有「车机最近 3 分钟内真上报过」（sdt）才拿去比变化，免得拿旧状态误报。
         let nowSec = CarAPI.nowMs() / 1000
         if c.sdt > 0 && nowSec - c.sdt <= 180 {
+            // 1.77：启动位没置 1 但小电瓶电压 ≥13V 时，变化提醒也按「已启动」口径
+            let voltStarted = voltSaysStarted(c.volt)
             trackChanges(src: "云端", armed: c.armed,
                          door: c.doorValid ? c.doorOpen : nil,
-                         acc: c.acc, eng: c.eng)
+                         acc: c.acc || voltStarted, eng: c.eng || voltStarted)
         }
         checkBatteryLow(c.volt)
         resolvePlace(c)
@@ -7859,17 +7900,21 @@ final class AutoEngine: NSObject, ObservableObject {
             chgDoor = d
         }
         if let a = armed {
-            if let old = chgArmed, old != a {
+            // 1.71：启动 / 行驶中车机把设防位清 0（vst=000018A0），不是真的解锁 ——
+            // 车在行车自动落锁。按「已锁车」比，别在开车时弹「车辆已解锁」。
+            // 1.72：行驶中被手动开过锁（driveUnlocked）则恢复按未锁处理。
+            let eff = a || driveLocked
+            if let old = chgArmed, old != eff {
                 let own = now - max(lastUnlockAt, lastLockAt) < 20_000
                 if own {
-                    skipped.append(a ? "已上锁" : "已解锁")
-                } else if a {
+                    skipped.append(eff ? "已上锁" : "已解锁")
+                } else if eff {
                     notes.append(("车辆已上锁", src + "上报：车锁已设防", false))
                 } else {
                     notes.append(("车辆已解锁", src + "上报：车锁未设防", false))
                 }
             }
-            chgArmed = a
+            chgArmed = eff
         }
         if let c = cat {
             if let old = chgEngCat {
@@ -7878,18 +7923,19 @@ final class AutoEngine: NSObject, ObservableObject {
                     var title = ""
                     var body = src + "上报："
                     switch (old, c) {
+                    // 1.76：这是电车，没有发动机 / 怠速；0x10 位是「车辆启动（READY）」位
                     case (_, 2):
                         title = "车辆已启动"
-                        body += "发动机已启动"
+                        body += "车辆已上电启动"
                     case (2, 1):
                         title = "车辆已熄火"
-                        body += "发动机已停，ACC 仍通电"
+                        body += "车辆已停止启动，ACC 仍通电"
                     case (2, 0), (1, 0):
                         title = (old == 2) ? "车辆已熄火" : "车辆已断电"
-                        body += "已熄火断电"
+                        body += "已下电"
                     case (0, 1):
                         title = "车辆已通电"
-                        body += "ACC 已打开，发动机未启动"
+                        body += "ACC 已打开，车辆未启动"
                     default:
                         break
                     }
@@ -8253,13 +8299,58 @@ final class AutoEngine: NSObject, ObservableObject {
         refreshStatus()
     }
 
-    /// 把状态字折成「行驶中 / 已启动 / ACC 通电 / 熄火」。
+    /// 1.75：BLE 状态帧本身没有车速，只能借用云端缓存 —— 但缓存必须够新鲜，
+    /// 否则上一次行驶时的 40 km/h 会被一直沿用，停车熄火后仍判成「行驶中」。
+    private func freshCloudSpeedKph() -> Int {
+        guard let c = car else { return 0 }
+        let now = CarAPI.nowMs()
+        if c.reportedAt > 0 && now - c.reportedAt > 180_000 { return 0 }
+        return max(0, c.speedKph)
+    }
+
+    /// 1.77：小电瓶电压兜底判启动（电车没有转速可看）。
     ///
-    /// 蓝牙帧只带 acc/eng，车速只有网络才有，所以两边各贡献一半。
+    /// 实测这台车物理启动（READY）后，云端/BLE 的启动位不一定及时置 1，
+    /// 但 DC-DC 一工作，小电瓶电压会从 12.x V 升到 13 V 以上（常见 13.8~14.4）。
+    /// 平台给的是「伏 × 10」（125 = 12.5 V），已是小数就原样。
+    private func voltValue(_ raw: String) -> Double? {
+        let t = raw.trimmingCharacters(in: .whitespaces)
+        guard let v = Double(t), v > 0 else { return nil }
+        if v >= 30 && v < 300 { return v / 10 }
+        if v >= 300 { return nil }
+        return v
+    }
+
+    private func voltSaysStarted(_ raw: String) -> Bool {
+        guard let v = voltValue(raw) else { return false }
+        return v >= 13.0 && v < 18.0
+    }
+
+    /// 1.77：电压兜底只在云端快照够新鲜时生效（5 分钟内），
+    /// 否则 App 长时间没联网，车早下电了还拿旧的 13.8V 当成「已启动」。
+    private func voltStartFallback() -> Bool {
+        guard let c = car else { return false }
+        let now = CarAPI.nowMs()
+        if c.fetchedAt > 0 && now - c.fetchedAt > 300_000 { return false }
+        return voltSaysStarted(c.volt)
+    }
+
+    /// 把状态字折成「行驶中 / 已启动 / ACC 通电 / 熄火」。
+    /// 电车没有发动机转速；启动判定 = 启动（READY）位 **或** 小电瓶电压 ≥ 13.0V。
+    ///
+    /// 蓝牙帧只带 ACC / 启动位，车速只有网络才有，所以两边各贡献一半。
     private func updateVehState(acc: Bool, eng: Bool, speedKph: Int) {
-        let txt = Logic.vehicleStateText(speedKph: speedKph, acc: acc, eng: eng)
+        let voltStarted = voltStartFallback()
+        let powered = eng || voltStarted
+        // 1.75/1.76/1.77：车辆没启动时车速一律按 0 —— 云端缓存车速和
+        // 电源位是两路数据，拼在一起会把「启动后又下电」误判成行驶中。
+        let sp = powered ? max(0, speedKph) : 0
+        if liveSpeedKph != sp { liveSpeedKph = sp }
+        let txt = Logic.vehicleStateText(speedKph: sp, acc: acc || voltStarted, eng: powered)
         if txt != vehStateText { vehStateText = txt }
         if !vehStateShown { vehStateShown = true }
+        // 1.72：熄火 / 非启动状态 → 行驶中手动解锁的记录作废，回到车机设防位口径
+        if !driveRunning && driveUnlocked { driveUnlocked = false }
     }
 
     /// 当前是否真的在屏幕上。省电退避按它分档，不能写死。
@@ -8449,7 +8540,7 @@ final class AutoEngine: NSObject, ObservableObject {
         h += " · 蓝牙\(connected ? "已连接" : "未连接")"
         if connected { h += "（RSSI \(rssi) dBm）" }
         h += " · 通道：\(Logic.modeName(chMode))\n"
-        let arm = armedKnown ? (armed ? "已锁车" : "未锁车") : "未知"
+        let arm = (armedKnown || driveRunning) ? ((armed || driveLocked) ? "已锁车" : "未锁车") : "未知"
         let door = doorShown ? (doorAlert ? "有车门开着" : "车门全关") : "未知"
         let veh = vehStateShown ? vehStateText : "未知"
         h += "车锁：\(arm) · 车门：\(door) · 车况：\(veh)\n"
@@ -8457,8 +8548,10 @@ final class AutoEngine: NSObject, ObservableObject {
             var f: [String] = []
             f.append("电压 " + (c.volt.isEmpty ? "—" : c.volt))
             f.append("温度 " + (c.temp.isEmpty ? "—" : c.temp))
-            f.append("车速 \(c.speedKph) km/h")
-            f.append("车机信号 " + (c.gsmol >= 0 ? "\(c.gsmol)/4" : "—"))
+            f.append("车速 \(liveSpeedKph) km/h")
+            // 1.70：gsmol 是在线状态不是信号强度：1 在线 / 2 在线但到期 / 0 离线
+            let gsm = c.gsmol == 1 ? "在线" : (c.gsmol == 2 ? "在线（到期）" : (c.gsmol == 0 ? "离线" : "—"))
+            f.append("车机网络 " + gsm)
             f.append("方向 " + (c.dir >= 0 ? "\(c.dir)°" : "—"))
             f.append("车机最后上报 " + Diary.stamp(c.sdt))
             f.append("定位时间 " + Diary.stamp(c.tdt))
@@ -8662,7 +8755,9 @@ extension AutoEngine: BleCentralDelegate {
         if body.count > 5 && (body[5] & 0x18) != 0 {
             bleAcc = (body[5] & 0x08) != 0
             bleEng = (body[5] & 0x10) != 0
-            updateVehState(acc: bleAcc, eng: bleEng, speedKph: car?.speedKph ?? 0)
+            // 1.75：车速借用必须过新鲜度；车辆没启动（READY 位 0）时直接 0，不沿用上次行驶的速度
+            updateVehState(acc: bleAcc, eng: bleEng,
+                           speedKph: bleEng ? freshCloudSpeedKph() : 0)
         }
 
         // 1.64：每帧都过一次变化检测（3 秒一帧，比云端快）；电源位全 0 时不当「熄火」用
@@ -9605,12 +9700,16 @@ struct MainView: View {
         return "五菱控车  v\(v) (\(b)) · \(AutoEngine.buildTag)"
     }
 
+    /// 1.71：启动 / 行驶中车机清掉设防位不代表没锁（行车自动落锁）→ 已锁车
+    /// 1.72：行驶中被手动解锁过（driveUnlocked）→ 如实显示未锁车
     private var armedText: String {
+        if e.driveRunning { return e.driveUnlocked ? "未锁车" : "已锁车" }
         if !e.armedKnown { return "状态未知" }
         return e.armed ? "已锁车" : "未锁车"
     }
 
     private var armedColor: Color {
+        if e.driveRunning { return e.driveUnlocked ? UI.warn : UI.ok }
         if !e.armedKnown { return UI.dim }
         return e.armed ? UI.ok : UI.warn
     }
@@ -9644,8 +9743,8 @@ struct MainView: View {
 
     // MARK: 1.64 车况读数（电压 / 温度 / 车速）与方向 / 车机信号
 
-    /// 云端最后一次状态里的车速。> 0 才算在行驶（停车时车机 speed=0）。
-    private var liveSpeed: Int { return max(0, e.car?.speedKph ?? 0) }
+    /// 1.75：用引擎算好的可信车速（熄火 / 旧缓存归 0），不再直接读 car.speedKph
+    private var liveSpeed: Int { return max(0, e.liveSpeedKph) }
 
     /// 电压：车机给的是「伏 × 10」（实测 136 → 13.6 V）；已是小数就原样；
     /// 30~100 是量纲不明，不硬猜（同 Android 1.14 的口径）。
@@ -9671,18 +9770,38 @@ struct MainView: View {
         return names[i]
     }
 
-    /// 车机网络信号格：gsmol 1~4（差/中/良/好），0 = 无信号，-1 = 平台没给（不显示）
-    private var signalLevel: Int? {
-        guard let c = e.car, c.gsmol >= 0 else { return nil }
-        return min(4, c.gsmol)
+    /// 1.70：车机网络状态。原版 `lloc.gsmol` **不是信号强度**，只有三种取值：
+    /// 1 = 在线，2 = 在线但服务到期，0 = 离线（其余值当没给）。
+    /// 原版界面也只画 `st_gsm.png / st_gsm_off.png` 两态图标，没有 1~4 格；
+    /// 之前把它当格数，平台恒给 1 就永远亮一格，所以改成「圆点 + 文字」。
+    private var gsmTag: (text: String, color: Color)? {
+        guard let c = e.car else { return nil }
+        switch c.gsmol {
+        case 1: return ("车机在线", UI.ok)
+        case 2: return ("车机到期", UI.warn)
+        case 0: return ("车机离线", UI.dim.opacity(0.55))
+        default: return nil
+        }
     }
 
     /// 状态大字右侧的读数（1.64）：行驶时显示车速；停车时显示电压 / 温度。
+    /// 1.73：行驶车速放大到与「已锁车」同级（38pt），一眼就能看到；停车时电压/温度保持小号。
     /// 云端还没数据时什么都不占位，保持原来的留白。
     @ViewBuilder
     private var heroReadout: some View {
         if liveSpeed > 0 {
-            heroStat(String(liveSpeed), "km/h", "车速")
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(String(liveSpeed))
+                    .font(.system(size: 38, weight: .bold))
+                    .tracking(-0.6)
+                    .foregroundColor(UI.text)
+                Text("km/h")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundColor(UI.dim)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .accessibilityLabel("车速 \(liveSpeed) km/h")
         } else if !voltValue.isEmpty || !tempValue.isEmpty {
             HStack(alignment: .top, spacing: 16) {
                 if !voltValue.isEmpty { heroStat(voltValue, "V", "电压") }
@@ -9707,16 +9826,16 @@ struct MainView: View {
         }
     }
 
-    private func signalBars(_ level: Int) -> some View {
-        HStack(alignment: .bottom, spacing: 2) {
-            ForEach(0..<4, id: \.self) { i in
-                RoundedRectangle(cornerRadius: 1, style: .continuous)
-                    .fill(i < level ? UI.dim : UI.dim.opacity(0.26))
-                    .frame(width: 3, height: CGFloat(5 + i * 3))
-            }
+    private func gsmTagView(_ g: (text: String, color: Color)) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(g.color)
+                .frame(width: 6, height: 6)
+            Text(g.text)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(UI.dim)
         }
-        .frame(height: 14, alignment: .bottom)
-        .accessibilityLabel("车机信号 \(level) 格")
+        .accessibilityLabel(g.text)
     }
 
     // MARK: 1.65 主界面下拉刷新（iOS 14 没有原生 .refreshable，自绘）
@@ -9914,7 +10033,7 @@ struct MainView: View {
 
     private var heroBlock: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 1.64：标题行右侧放「方向 + 车机信号格」（数据来自云端 lloc.dir / lloc.gsmol）
+            // 1.64：标题行右侧放「方向 + 车机网络状态」（数据来自云端 lloc.dir / lloc.gsmol）
             HStack(spacing: 8) {
                 Text("当前状态")
                     .font(.system(size: 11, weight: .semibold))
@@ -9933,8 +10052,8 @@ struct MainView: View {
                         .foregroundColor(UI.dim)
                     }
                 }
-                if let lv = signalLevel {
-                    signalBars(lv)
+                if let g = gsmTag {
+                    gsmTagView(g)
                 }
             }
 
@@ -10166,10 +10285,10 @@ struct MainView: View {
         .padding(.top, 6)
         .alert(isPresented: $showEngine) {
             Alert(
-                title: Text(engineStart ? "远程启动发动机？" : "远程熄火？"),
+                title: Text(engineStart ? "远程启动车辆？" : "远程熄火？"),
                 message: Text(engineStart
-                              ? "请确认车停在安全位置、档位在 P 挡、周围没有人。启动后车辆会保持怠速。"
-                              : "行驶中熄火会失去助力，请确认车已停稳。"),
+                              ? "请确认车停在安全位置、档位在 P 挡、周围没有人。启动后车辆会保持启动（READY）状态。"
+                              : "行驶中下电会失去助力，请确认车已停稳。"),
                 primaryButton: .destructive(Text(engineStart ? "启动" : "熄火")) {
                     if engineStart { e.startEngine() } else { e.stopEngine() }
                 },
@@ -12206,7 +12325,7 @@ struct MapPage: View {
             HStack(spacing: 14) {
                 infoItem("电压", voltText)
                 infoItem("温度", tempText)
-                infoItem("速度", String(e.car?.speedKph ?? 0) + " km/h")
+                infoItem("速度", String(e.liveSpeedKph) + " km/h")
             }
 
             if !e.placeText.isEmpty {
