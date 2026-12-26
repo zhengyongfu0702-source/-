@@ -4637,7 +4637,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1126a"
+    static let buildTag = "b1127a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -8863,13 +8863,17 @@ struct MainView: View {
                 .foregroundColor(UI.dim)
                 .padding(.top, 8)
 
-            if !e.placeText.isEmpty || hasCoord {
+            if let c = carCoord {
+                miniMapBlock(c)
+                    .padding(.top, 15)
+            } else if !e.placeText.isEmpty {
+                // 还没拿到车辆坐标：退回成一行地址文字，点一下仍可尝试打开地图页
                 Button(action: { toggleMap() }) {
                     HStack(spacing: 6) {
                         Image(systemName: "mappin")
                             .font(.system(size: 13))
                             .foregroundColor(UI.dim)
-                        Text(e.placeText.isEmpty ? "查看车辆位置" : e.placeText)
+                        Text(e.placeText)
                             .font(.system(size: 13))
                             .foregroundColor(UI.text)
                             .lineLimit(1)
@@ -8908,6 +8912,44 @@ struct MainView: View {
         }
         .padding(.horizontal, 20)
         .padding(.top, 12)
+    }
+
+    /// 1.62：小地图。静态预览（不接管手势），底部压一条地址栏；整块可点，进全屏地图页。
+    private func miniMapBlock(_ c: (lat: Double, lng: Double)) -> some View {
+        let name = e.devName.isEmpty ? "我的车" : e.devName
+        let place = e.placeText.isEmpty ? "查看车辆位置" : e.placeText
+        return Button(action: { toggleMap() }) {
+            ZStack(alignment: .bottom) {
+                MiniMapView(lat: c.lat, lng: c.lng, title: name)
+                    .frame(height: 150)
+                    .frame(maxWidth: .infinity)
+
+                HStack(spacing: 6) {
+                    Image(systemName: "mappin")
+                        .font(.system(size: 12))
+                        .foregroundColor(UI.dim)
+                    Text(place)
+                        .font(.system(size: 12))
+                        .foregroundColor(UI.text)
+                        .lineLimit(1)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(UI.dim.opacity(0.6))
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 9)
+                .background(UI.card.opacity(0.92))
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(UI.line, lineWidth: 1)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+        .accessibilityLabel(place)
     }
 
     private func noteLine(_ text: String, color: Color, bold: Bool) -> some View {
@@ -9204,6 +9246,92 @@ struct CarMapView: UIViewRepresentable {
                                             latitudinalMeters: 500,
                                             longitudinalMeters: 500),
                          animated: false)
+        }
+    }
+}
+
+// MARK: - 主页小地图（1.62）
+
+/// 主页上的静态小地图：只负责「一眼看见车在哪」，不接手势、不能拖。
+///
+/// 和全屏地图页共用 `MapGeo.display`（WGS-84 → GCJ-02）与 `CarPinView` 车标，
+/// 避免出现「小图上偏五百米、大图对」的两套坐标。
+/// 刷新节流：只有车坐标真的变了才动视野，否则每拍状态刷新都会让地图重绘/闪一下。
+struct MiniMapView: UIViewRepresentable {
+
+    let lat: Double
+    let lng: Double
+    let title: String
+
+    final class Coord: NSObject, MKMapViewDelegate {
+        var lastLat = Double.nan
+        var lastLng = Double.nan
+        var lastName = ""
+        var pin: CarPoint?
+
+        func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            guard let p = annotation as? CarPoint else { return nil }
+            let id = "miniCarPin"
+            if let v = mapView.dequeueReusableAnnotationView(withIdentifier: id) as? CarPinView {
+                v.annotation = p
+                return v
+            }
+            return CarPinView(annotation: p, reuseIdentifier: id)
+        }
+    }
+
+    func makeCoordinator() -> Coord {
+        return Coord()
+    }
+
+    func makeUIView(context: Context) -> MKMapView {
+        let mv = MKMapView()
+        mv.delegate = context.coordinator
+        // 整块外面是 SwiftUI Button：地图自己不接触摸，点击才会落到按钮上
+        mv.isUserInteractionEnabled = false
+        mv.isZoomEnabled = false
+        mv.isScrollEnabled = false
+        mv.isRotateEnabled = false
+        mv.isPitchEnabled = false
+        mv.showsCompass = false
+        mv.showsScale = false
+        mv.showsUserLocation = false
+        mv.showsBuildings = true
+        // 小图只留路网与地名，去掉商铺图标，越干净越好认
+        mv.pointOfInterestFilter = .excludingAll
+        return mv
+    }
+
+    func updateUIView(_ mv: MKMapView, context: Context) {
+        let c = context.coordinator
+        let first = (c.pin == nil)
+        let moved = abs(lat - c.lastLat) > 0.0001 || abs(lng - c.lastLng) > 0.0001
+
+        if first {
+            let p = CarPoint(MapGeo.display(lat: lat, lng: lng), title)
+            c.pin = p
+            c.lastLat = lat
+            c.lastLng = lng
+            c.lastName = title
+            mv.addAnnotation(p)
+        } else if moved {
+            c.pin?.coordinate = MapGeo.display(lat: lat, lng: lng)
+            c.lastLat = lat
+            c.lastLng = lng
+        }
+
+        if first || moved {
+            let center = MapGeo.display(lat: lat, lng: lng)
+            mv.setRegion(MKCoordinateRegion(center: center,
+                                            latitudinalMeters: 520,
+                                            longitudinalMeters: 520),
+                         animated: false)
+        }
+
+        if c.lastName != title, let p = c.pin {
+            c.lastName = title
+            p.title = title
+            (mv.view(for: p) as? CarPinView)?.setName(title)
         }
     }
 }
