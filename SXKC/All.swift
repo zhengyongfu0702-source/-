@@ -1564,9 +1564,11 @@ enum Power {
 /// iOS 的 App 被系统回收时不会有任何回调，界面里的日志全部丢失。
 /// 自动模式出问题时（比如该开锁没开、该锁没锁），唯一能回溯的现场就是这份文件。
 ///
-/// 落盘策略与 Android 版一致：
-/// - 追加写 `Documents/logs/run.log`；
-/// - 超过 512KB 滚动一代到 `run.1.log`，只留一代，不会无限涨；
+/// 1.68 起改为**长期保留、不设上限**：
+/// - 按自然月追加写 `Documents/logs/run-YYYY-MM.log`；
+/// - 不再滚动覆盖、不再按 512KB 截断 —— 过去的月份一直是全量，除非用户手动清空；
+/// - 旧版的 `run.log` / `run.1.log` 首次写入前改名为 `run-old-1.log` / `run-old-2.log` 留在原地，
+///   读取时排在最前面，不丢历史；
 /// - 异步串行写，绝不阻塞 BLE 回调线程。
 ///
 /// iOS 补充：Documents 目录在「文件」App 里可见（需 Info.plist 打开文件共享），
@@ -1576,7 +1578,6 @@ final class RunLog {
     static let shared = RunLog()
 
     private let queue = DispatchQueue(label: "cn.sxkc.runlog", qos: .utility)
-    private let maxBytes: Int = 512 * 1024
 
     private lazy var dir: URL = {
         let fm = FileManager.default
@@ -1588,8 +1589,16 @@ final class RunLog {
         return d
     }()
 
-    private lazy var file: URL = dir.appendingPathComponent("run.log")
-    private lazy var bak: URL = dir.appendingPathComponent("run.1.log")
+    /// 旧版滚动文件（升级前的 run.log / run.1.log），首次写入前改名归档
+    private lazy var legacyFile: URL = dir.appendingPathComponent("run.log")
+    private lazy var legacyBak: URL = dir.appendingPathComponent("run.1.log")
+
+    private lazy var monthFmt: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM"
+        return f
+    }()
 
     private lazy var ts: DateFormatter = {
         let f = DateFormatter()
@@ -1600,49 +1609,86 @@ final class RunLog {
 
     private init() {}
 
+    /// 把旧的两个文件改名归档，之后只往月份文件里追加。
+    private func migrateLegacyIfNeeded() {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: legacyBak.path) {
+            let dst = dir.appendingPathComponent("run-old-2.log")
+            try? fm.removeItem(at: dst)
+            try? fm.moveItem(at: legacyBak, to: dst)
+        }
+        if fm.fileExists(atPath: legacyFile.path) {
+            let dst = dir.appendingPathComponent("run-old-1.log")
+            try? fm.removeItem(at: dst)
+            try? fm.moveItem(at: legacyFile, to: dst)
+        }
+    }
+
     /// 追加一行。任意线程可调用
     func write(_ line: String) {
-        let text = ts.string(from: Date()) + "  " + line + "\n"
+        let now = Date()
+        let text = ts.string(from: now) + "  " + line + "\n"
+        let month = monthFmt.string(from: now)
         queue.async { [weak self] in
             guard let self = self else { return }
-            self.rotateIfNeeded()
+            self.migrateLegacyIfNeeded()
             guard let data = text.data(using: .utf8) else { return }
-            if let h = try? FileHandle(forWritingTo: self.file) {
+            let url = self.dir.appendingPathComponent("run-\(month).log")
+            if let h = try? FileHandle(forWritingTo: url) {
                 h.seekToEndOfFile()
                 h.write(data)
                 h.closeFile()
             } else {
-                try? data.write(to: self.file, options: .atomic)
+                try? data.write(to: url, options: .atomic)
             }
         }
     }
 
-    private func rotateIfNeeded() {
-        let fm = FileManager.default
-        guard let attrs = try? fm.attributesOfItem(atPath: file.path),
-              let size = attrs[.size] as? Int, size > maxBytes else { return }
-        try? fm.removeItem(at: bak)
-        try? fm.moveItem(at: file, to: bak)
-    }
-
-    /// 读出全部日志（诊断页「后台日志」按钮用）
+    /// 读出全部日志（从旧到新）。长期保留，不再有 512KB 上限。
+    ///
+    /// 旧版遗留文件排最前，其后是 `run-YYYY-MM.log` 按文件名（即时间）升序；
+    /// 每个月前插一行 `===== YYYY-MM =====`，日记解析时用它补全年份。
     func readAll() -> String {
+        let fm = FileManager.default
         var out = ""
-        if let s = try? String(contentsOf: bak, encoding: .utf8), !s.isEmpty {
-            out += "===== 上一代（run.1.log） =====\n" + s + "\n"
+        // 升级后还没写过日志时，旧版 run.1.log / run.log 仍在原地；迁移完成后是 run-old-2 / run-old-1。
+        // 两组都读一遍，先出现的排前面，保证刚升级完打开日记也能看到历史。
+        for name in ["run-old-2.log", "run-old-1.log", "run.1.log", "run.log"] {
+            let u = dir.appendingPathComponent(name)
+            if let s = try? String(contentsOf: u, encoding: .utf8), !s.isEmpty {
+                out += "===== 旧日志 \(name) =====\n"
+                out += s.hasSuffix("\n") ? s : s + "\n"
+            }
         }
-        if let s = try? String(contentsOf: file, encoding: .utf8), !s.isEmpty {
-            out += "===== 本次（run.log） =====\n" + s
+        var months: [URL] = []
+        if let all = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            months = all.filter {
+                let n = $0.lastPathComponent
+                return n.hasPrefix("run-") && n.hasSuffix(".log") && !n.hasPrefix("run-old-")
+            }.sorted { $0.lastPathComponent < $1.lastPathComponent }
+        }
+        for u in months {
+            if let s = try? String(contentsOf: u, encoding: .utf8), !s.isEmpty {
+                let period = String(u.deletingPathExtension().lastPathComponent.dropFirst(4))
+                out += "===== \(period) =====\n"
+                out += s.hasSuffix("\n") ? s : s + "\n"
+            }
         }
         return out.isEmpty ? "（还没有落盘日志）" : out
     }
 
-    /// 清空：文件与备份一起删
+    /// 清空：遗留文件与所有月份文件一起删（日记也会跟着清空）
     func clear() {
         queue.async { [weak self] in
             guard let self = self else { return }
-            try? FileManager.default.removeItem(at: self.file)
-            try? FileManager.default.removeItem(at: self.bak)
+            let fm = FileManager.default
+            try? fm.removeItem(at: self.legacyFile)
+            try? fm.removeItem(at: self.legacyBak)
+            if let all = try? fm.contentsOfDirectory(at: self.dir, includingPropertiesForKeys: nil) {
+                for u in all where u.lastPathComponent.hasPrefix("run-") && u.pathExtension == "log" {
+                    try? fm.removeItem(at: u)
+                }
+            }
         }
     }
 }
@@ -1655,15 +1701,16 @@ final class RunLog {
 /// 1.67：使用日记（给 AI 分析用的整理层）。
 ///
 /// 不另存一份数据：`AutoEngine.log` 每次都会经 `RunLog` 落盘（一行
-/// `MM-dd HH:mm:ss  内容`），日记只是把这些行按天分组、筛出关键事件，
-/// 再由 `AutoEngine.diaryReport(span:)` 拼成一份可直接粘贴给 AI 的文本。
+/// `MM-dd HH:mm:ss  内容`，按月归档 `run-YYYY-MM.log`，长期保留不设上限），
+/// 日记只是把这些行按天分组、筛出关键事件，再由
+/// `AutoEngine.diaryReport(span:)` 拼成一份可直接粘贴给 AI 的文本。
 /// 不联网、不上传，只有用户点「复制」或「分享」时内容才离开手机。
 enum Diary {
 
     /// 一条落盘日志拆出来的结构
     struct Entry: Identifiable {
         let id = UUID()
-        let day: String     // "12-26"
+        let day: String     // "2026-12-26"（1.68 起带年份，长期保留跨年也不会混）
         let time: String    // "14:20:00"
         let text: String    // 正文（不带日期时间）
         let raw: String     // 原始整行
@@ -1685,6 +1732,14 @@ enum Diary {
         return f.string(from: date)
     }
 
+    /// "2026-12-26"
+    static func ymd(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: date)
+    }
+
     static func fileStamp(_ date: Date = Date()) -> String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
@@ -1701,24 +1756,36 @@ enum Diary {
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(sec)))
     }
 
-    /// 最近 N 天（含今天）的 "MM-dd" 集合；N = 0 表示不限制
+    /// 最近 N 天（含今天）的 "yyyy-MM-dd" 集合；N = 0 表示不限制
     static func recentDaySet(_ n: Int, now: Date = Date()) -> Set<String> {
         guard n > 0 else { return [] }
         var set = Set<String>()
         let cal = Calendar(identifier: .gregorian)
         for i in 0..<n {
             if let d = cal.date(byAdding: .day, value: -i, to: now) {
-                set.insert(mmdd(d))
+                set.insert(ymd(d))
             }
         }
         return set
     }
 
+    /// 列表标题：今年的写 "12-26 · 今天"，往年写成完整日期 "2025-12-26"
     static func dayTitle(_ day: String) -> String {
-        let today = mmdd(Date())
-        let yesterday = mmdd(Date().addingTimeInterval(-86400))
-        if day == today { return day + " · 今天" }
-        if day == yesterday { return day + " · 昨天" }
+        let today = ymd(Date())
+        let yesterday = ymd(Date().addingTimeInterval(-86400))
+        let short = day.count >= 10 ? String(day.suffix(5)) : day
+        if day == today { return short + " · 今天" }
+        if day == yesterday { return short + " · 昨天" }
+        if day.hasPrefix(String(today.prefix(4))) { return short }
+        return day
+    }
+
+    /// 分析包标题用：今年的只写 MM-dd，往年保留年份
+    static func dayShort(_ day: String) -> String {
+        let thisYear = String(ymd(Date()).prefix(4))
+        if day.hasPrefix(thisYear + "-") && day.count >= 10 {
+            return String(day.suffix(5))
+        }
         return day
     }
 
@@ -1727,52 +1794,85 @@ enum Diary {
         case 1: return "今天"
         case 3: return "近 3 天"
         case 7: return "近 7 天"
+        case 30: return "近 30 天"
         default: return "全部"
         }
     }
 
     // MARK: 解析
 
-    private static func isDigit(_ c: Character) -> Bool {
-        return c >= "0" && c <= "9"
-    }
-
-    private static func isTime(_ a: [Character], _ i: Int) -> Bool {
-        guard i + 8 <= a.count else { return false }
-        return isDigit(a[i]) && isDigit(a[i + 1]) && a[i + 2] == ":" &&
-               isDigit(a[i + 3]) && isDigit(a[i + 4]) && a[i + 5] == ":" &&
-               isDigit(a[i + 6]) && isDigit(a[i + 7])
+    private static func isDigit(_ b: UInt8) -> Bool {
+        return b >= 48 && b <= 57
     }
 
     /// 把 `RunLog.readAll()` 的文本拆成条目。
     ///
-    /// 落盘格式：`12-26 14:20:00  14:20:00 ▶ 手动刷新…`
-    /// （外层 `MM-dd HH:mm:ss` 是 RunLog 加的，内层 `HH:mm:ss` 是 log 带的）。
-    /// 也兼容只有外层时间的行；`=====` 分段标题跳过。
+    /// 落盘格式：
+    /// - 月份头：`===== 2026-12 =====`（或旧日志的 `===== 旧日志 run-old-1.log =====`）
+    /// - 条目：`12-26 14:20:00  14:20:00 ▶ 手动刷新…`
+    ///   （外层 `MM-dd HH:mm:ss` 是 RunLog 加的，内层 `HH:mm:ss` 是 log 带的）
+    ///
+    /// 1.68 起 day 带年份：优先用当前月份头；没有月份头的旧日志按当前日期倒推
+    /// （月份比现在大 → 算去年）。按字节扫描，长期积累几十万行也不会太慢。
     static func parse(_ rawText: String) -> [Entry] {
         var out: [Entry] = []
+        let now = Date()
+        let cal = Calendar(identifier: .gregorian)
+        let nowYear = cal.component(.year, from: now)
+        let nowMonth = cal.component(.month, from: now)
+        var curYM: String? = nil
+
         for raw in rawText.split(separator: "\n", omittingEmptySubsequences: true) {
-            let line = String(raw)
-            if line.hasPrefix("=") { continue }
-            let a = Array(line)
-            if a.count < 14 { continue }
-            guard isDigit(a[0]), isDigit(a[1]), a[2] == "-", isDigit(a[3]), isDigit(a[4]) else { continue }
-            let day = String(a[0..<5])
-            var i = 5
-            while i < a.count && a[i] == " " { i += 1 }
-            guard i + 8 <= a.count, isTime(a, i) else { continue }
-            let time = String(a[i..<(i + 8)])
-            i += 8
-            while i < a.count && a[i] == " " { i += 1 }
-            // 跳过内层的 HH:mm:ss（写日志时带的那一个）
-            if i + 8 <= a.count && isTime(a, i) {
-                i += 8
-                while i < a.count && a[i] == " " { i += 1 }
+            let b = Array(raw.utf8)
+            // 分段头 ===== ...
+            if b.count >= 3 && b[0] == 61 && b[1] == 61 && b[2] == 61 {
+                var i = 0
+                while i < b.count && b[i] == 61 { i += 1 }
+                while i < b.count && b[i] == 32 { i += 1 }
+                if i + 7 <= b.count,
+                   isDigit(b[i]), isDigit(b[i + 1]), isDigit(b[i + 2]), isDigit(b[i + 3]),
+                   b[i + 4] == 45, isDigit(b[i + 5]), isDigit(b[i + 6]) {
+                    // 必须是 "YYYY-MM" 之后紧跟空格或 '='（排除 "旧日志 run-..."）
+                    if i + 7 == b.count || b[i + 7] == 32 || b[i + 7] == 61 {
+                        curYM = String(decoding: b[i..<(i + 7)], as: UTF8.self)
+                        continue
+                    }
+                }
+                curYM = nil
+                continue
             }
-            guard i < a.count else { continue }
-            let text = String(a[i...])
+            // "MM-DD HH:mm:ss"
+            guard b.count >= 14,
+                  isDigit(b[0]), isDigit(b[1]), b[2] == 45,
+                  isDigit(b[3]), isDigit(b[4]), b[5] == 32,
+                  isDigit(b[6]), isDigit(b[7]), b[8] == 58,
+                  isDigit(b[9]), isDigit(b[10]), b[11] == 58,
+                  isDigit(b[12]), isDigit(b[13]) else { continue }
+            let mmdd = String(decoding: b[0..<5], as: UTF8.self)
+            let time = String(decoding: b[6..<14], as: UTF8.self)
+            let ym: String
+            if let c = curYM {
+                ym = c
+            } else {
+                let mm = Int(mmdd.prefix(2)) ?? nowMonth
+                let yy = mm > nowMonth ? nowYear - 1 : nowYear
+                ym = String(format: "%04d-%02d", yy, mm)
+            }
+            let day = ym + "-" + mmdd
+            var i = 14
+            while i < b.count && b[i] == 32 { i += 1 }
+            // 跳过内层的 HH:mm:ss（写日志时带的那一个）
+            if i + 8 <= b.count,
+               isDigit(b[i]), isDigit(b[i + 1]), b[i + 2] == 58,
+               isDigit(b[i + 3]), isDigit(b[i + 4]), b[i + 5] == 58,
+               isDigit(b[i + 6]), isDigit(b[i + 7]) {
+                i += 8
+                while i < b.count && b[i] == 32 { i += 1 }
+            }
+            guard i < b.count else { continue }
+            let text = String(decoding: b[i...], as: UTF8.self)
             if text.isEmpty { continue }
-            out.append(Entry(day: day, time: time, text: text, raw: line))
+            out.append(Entry(day: day, time: time, text: text, raw: String(raw)))
         }
         return out
     }
@@ -1803,7 +1903,7 @@ enum Diary {
             }
             bucket[e.day]?.append(e)
         }
-        // 落盘顺序就是时间顺序（先 run.1.log 再 run.log），倒序让最新的一天在最上面
+        // 落盘顺序就是时间顺序（旧文件在前、新文件在后），倒序让最新的一天在最上面
         return order.reversed().map { d in Day(day: d, entries: bucket[d] ?? []) }
     }
 
@@ -1816,12 +1916,16 @@ enum Diary {
         let evCount = evDays.reduce(0) { $0 + $1.entries.count }
         var out = header
         if !out.hasSuffix("\n") { out += "\n" }
+        let allDays = Set(all.map { $0.day }).count
         out += "\n════ 使用日记 · 关键事件（\(spanTitle(recentDays))，共 \(evCount) 条）════\n"
+        if recentDays == 0 && allDays > 0 {
+            out += "（长期保留：共 \(allDays) 天记录，无时间上限）\n"
+        }
         if evDays.isEmpty {
             out += "（\(spanTitle(recentDays))还没有记录）\n"
         } else {
             for d in evDays {
-                out += "▼ \(d.day)（\(d.entries.count) 条）\n"
+                out += "▼ \(dayShort(d.day))（\(d.entries.count) 条）\n"
                 for e in d.entries {
                     out += "\(e.time)  \(e.text)\n"
                 }
@@ -1833,10 +1937,10 @@ enum Diary {
             out += "（还没有落盘日志）\n"
         } else {
             for e in tail {
-                out += "\(e.day) \(e.time)  \(e.text)\n"
+                out += "\(dayShort(e.day)) \(e.time)  \(e.text)\n"
             }
         }
-        out += "\n（说明：时间均为手机本地时间；日志里「▶」是人工或自动动作开始，「✓ / ✗」是结果，「⚠」是提醒。）\n"
+        out += "\n（说明：时间均为手机本地时间；日志里「▶」是人工或自动动作开始，「✓ / ✗」是结果，「⚠」是提醒；日志按月归档、长期保存。）\n"
         return out
     }
 
@@ -3939,6 +4043,8 @@ protocol BleCentralDelegate: AnyObject {
     func bleStatusBody(_ b: BleCentral, _ body: [UInt8])
     func bleDone(_ b: BleCentral, ok: Bool, msg: String)
     func bleConnected(_ b: BleCentral, _ connected: Bool)
+    /// 1.68：连接 10 秒超时（没连上就放弃）。AutoEngine 用来做连续超时退避
+    func bleConnectTimedOut(_ b: BleCentral)
     /// 诊断页：扫描到设备
     func bleDiscovered(_ b: BleCentral, _ p: CBPeripheral, rssi: Int, adv: [String: Any])
     /// 诊断页：服务枚举完成
@@ -3953,6 +4059,7 @@ extension BleCentralDelegate {
     func bleStatusBody(_ b: BleCentral, _ body: [UInt8]) {}
     func bleDone(_ b: BleCentral, ok: Bool, msg: String) {}
     func bleConnected(_ b: BleCentral, _ connected: Bool) {}
+    func bleConnectTimedOut(_ b: BleCentral) {}
     func bleDiscovered(_ b: BleCentral, _ p: CBPeripheral, rssi: Int, adv: [String: Any]) {}
     func bleServices(_ b: BleCentral, _ services: [CBService]) {}
 }
@@ -4241,6 +4348,7 @@ final class BleCentral: NSObject {
             guard let self = self, self.gen == g else { return }
             if !self.ready && self.peripheral != nil && !self.connected {
                 self.log("连接超时，放弃本次")
+                self.delegate?.bleConnectTimedOut(self)
                 if self.busy && !self.done {
                     self.fail("连不上车机 \(self.connectHint)")
                 }
@@ -4891,7 +4999,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1132a"
+    static let buildTag = "b1134a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -5089,6 +5197,20 @@ final class AutoEngine: NSObject, ObservableObject {
     private var manualQueued: Bool? = nil
     private var manualQueuedAt: Int64 = 0
 
+    // MARK: 车机忙（返回 38）自动重试（1.68）
+    /// 连续遇到 38 已重试的次数（最多 2 次）；成功或最终失败后归零
+    private var busy38Retries = 0
+    /// 重试排程令牌：期间若有新的指令发出，旧的排程作废
+    private var busy38Seq = 0
+
+    // MARK: 连接超时退避（1.68）
+    /// 连续「连接超时，放弃本次」的次数
+    private var connectTimeoutStreak = 0
+    /// 冷却截止时刻（ms）：在此之前自动重连先不发起
+    private var connectCoolUntil: Int64 = 0
+    /// 冷却结束后补一次重连的令牌（重复排程时旧的回调作废）
+    private var connectCoolToken = 0
+
     // MARK: 状态变化提醒（1.64）
 
     /// 上一次的基准。首次收到任何一侧的数据只记下来，不提醒。
@@ -5134,6 +5256,8 @@ final class AutoEngine: NSObject, ObservableObject {
     private var raceId = 0
     /// 本轮已有几条通道返回失败
     private var raceArrived = 0
+    /// 1.68：本轮竞速里两路各自的失败原因，用来识别「车机返回 38（忙）」后自动重试
+    private var raceMsgs: [String] = []
     /// 先到的通道：0=未定，1=蓝牙，2=网络
     private var raceWinner = 0
     /// 竞速起点
@@ -5365,6 +5489,7 @@ final class AutoEngine: NSObject, ObservableObject {
         // 开启自动模式 = 用户现在就要用，退避计数从头算
         reconnectFails = 0
         nextReconnectAt = 0
+        resetConnectBackoff()
         // 注意：这里**不再**预启动定位。1.25 起定位只在「蓝牙没信号」时才拉起，
         // 由 decideAction 按需启停。启动时先连蓝牙，连上就一分钱定位电都不花。
         ble.ensureConnected()
@@ -5397,6 +5522,8 @@ final class AutoEngine: NSObject, ObservableObject {
         reconnectToken += 1          // 作废挂着的那次断线重试
         reconnectFails = 0
         nextReconnectAt = 0
+        busy38Retries = 0
+        busy38Seq += 1
         autoLockRetryAt = 0
         autoLockFails = 0
         // 1.32：关掉自动模式，开锁守夜也一并收掉，否则 10 分钟后还会去查一次
@@ -5443,6 +5570,9 @@ final class AutoEngine: NSObject, ObservableObject {
         chgBleAt = 0
         chgLastKey = ""
         chgLastAt = 0
+        raceMsgs.removeAll()
+        busy38Retries = 0
+        resetConnectBackoff()
         engineCmdAt = 0
         doorWaitUntil = 0
         whyText = ""
@@ -5494,7 +5624,9 @@ final class AutoEngine: NSObject, ObservableObject {
         // `st.rssi` 由 decideAction 按「有没有新鲜 RSSI」折算后再用，这里不重复算。
 
         // 断线后按退避重连（人车分离时不要 4 秒一次地空转）
-        if running && !ble.isConnected && !ble.busy && now >= nextReconnectAt {
+        // 1.68：连续连接超时后的冷却期内不自动重连（否则每次事件/回前台都白等 10 秒）
+        if running && !ble.isConnected && !ble.busy && now >= nextReconnectAt
+            && autoConnectAllowed(now) {
             let d = Power.reconnectDelayMs(fails: max(1, reconnectFails),
                                            screenOn: screenOn, background: isBackground)
             nextReconnectAt = now + d
@@ -6145,6 +6277,56 @@ final class AutoEngine: NSObject, ObservableObject {
         log("· 开锁未成功 → 解除本次到访限制，下次靠近或重连会再试")
     }
 
+    /// 1.68：车机回 38（忙）后的自动重试。0.9 秒后再发一次；若期间状态已是目标值则直接收工。
+    private func scheduleBusyRetry(unlock: Bool, manual: Bool, attempt: Int) {
+        let want = unlock
+        busy38Seq += 1
+        let seq = busy38Seq
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self = self else { return }
+            guard self.busy38Seq == seq else { return }
+            guard !self.acting, !self.raceActive, !self.ble.busy else { return }
+            if self.armedKnown, self.armed == !want {
+                self.log("· 重试前发现已经是「\(want ? "已解锁" : "已锁车")」→ 不再下发")
+                self.busy38Retries = 0
+                self.lastResult = "已经\(want ? "解锁" : "锁车")了"
+                Haptic.ok()
+                return
+            }
+            if !manual, !self.running { self.busy38Retries = 0; return }
+            self.log("▶ 重试\(want ? "开锁" : "锁车")（车机刚才正忙，第 \(attempt)/2 次）")
+            self.requestAction(unlock: want, manual: manual)
+        }
+    }
+
+    /// 1.68：自动发起连接前问一句 —— 连续超时后的冷却期内先不连。
+    private func autoConnectAllowed(_ now: Int64) -> Bool {
+        return now >= connectCoolUntil
+    }
+
+    /// 用户手动操作 / 开自动模式：连接退避从头算。
+    private func resetConnectBackoff() {
+        connectTimeoutStreak = 0
+        connectCoolUntil = 0
+        connectCoolToken += 1
+    }
+
+    /// 冷却结束后自动补一次重连，免得用户得再切一次前后台。
+    private func scheduleConnectAfterCool() {
+        let now = CarAPI.nowMs()
+        guard connectCoolUntil > now else { return }
+        connectCoolToken += 1
+        let tk = connectCoolToken
+        let wait = Double(connectCoolUntil - now) / 1000.0 + 0.3
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
+            guard let self = self, self.connectCoolToken == tk else { return }
+            guard self.running, !self.ble.isConnected else { return }
+            self.log("· 蓝牙连接冷却结束 → 再试一次")
+            self.ble.ensureConnected()
+            self.evaluate("冷却结束重连")
+        }
+    }
+
     private func handleLinkLost() {
         guard running else { return }
         log("· 蓝牙断开 → 离开满 \(store.cfg.awayMs / 1000) 秒才锁（1.50 起不再看距离）")
@@ -6224,6 +6406,23 @@ final class AutoEngine: NSObject, ObservableObject {
     func manual(unlock: Bool) {
         let now = CarAPI.nowMs()
         let name = unlock ? "开锁" : "锁车"
+        // 用户手动点 = 现在就要用：清掉连接冷却与 38 重试计数
+        resetConnectBackoff()
+        busy38Retries = 0
+        busy38Seq += 1
+
+        // 1.68：自动刚把车开/锁好（5 秒内），用户又点了同一个方向 →
+        // 车机正忙会回 38，界面变成红字「两条通道都没成功」。这里直接按已达成处理。
+        if armedKnown, armed == !unlock {
+            let cmdAt = unlock ? lastUnlockAt : lastLockAt
+            let dt = now - cmdAt
+            if cmdAt > 0 && dt >= 0 && dt < 5000 {
+                log("· 手动\(name)：\(dt)ms 前刚成功执行过一次 → 已是目标状态，不重复下发")
+                lastResult = "已经\(unlock ? "解锁" : "锁车")了"
+                Haptic.ok()
+                return
+            }
+        }
 
         if acting {
             if !pendingManual && !ble.busy {
@@ -6312,6 +6511,7 @@ final class AutoEngine: NSObject, ObservableObject {
             return
         }
         log("▶ 网络\(unlock ? "开锁" : "锁车")")
+        resetConnectBackoff()
         // 1.53：这两条以前完全没有互斥，`acting` 为真时点一下会把状态整个覆盖，
         // 两条指令同时在飞，谁回来算谁的 —— 观感是「乱」。
         guard !acting else {
@@ -6334,6 +6534,7 @@ final class AutoEngine: NSObject, ObservableObject {
     ///   - auto: 系统自动触发（可重试、成功要通知）
     ///   - manual: 用户手动点的（失败不重试）
     private func requestAction(unlock: Bool, auto: Bool = false, manual: Bool = false) {
+        busy38Seq += 1
         guard !acting else {
             log("⚠︎ 上一条指令还在执行")
             return
@@ -6443,6 +6644,7 @@ final class AutoEngine: NSObject, ObservableObject {
         let id = raceId
         raceActive = true
         raceArrived = 0
+        raceMsgs.removeAll()
         raceWinner = 0
         raceT0 = now
         raceUnlock = unlock
@@ -6556,17 +6758,34 @@ final class AutoEngine: NSObject, ObservableObject {
         if ok {
             raceActive = false
             raceWinner = ch
+            busy38Retries = 0
             log("✓ 先到：\(Logic.channelName(ch)) · \(fmtSec(ms))（另一条通道已丢弃）")
             applyRaceSuccess(unlock: raceUnlock, ch: ch, ms: ms, auto: raceAuto)
             return
         }
         raceArrived += 1
+        raceMsgs.append(msg)
         log("这一路没成功（\(Logic.channelName(ch))：\(msg)），等另一路")
         if raceArrived >= 2 {
             raceActive = false
             endAction()
             // 1.53：失败立刻解禁同向去重，用户能马上再点一次
             clearManualDedupe()
+            // 1.68：车机回 38 是「上一条指令还没执行完 / 正忙」，不是真的失败。
+            // 多半是自动刚开完锁人又点了一下、或连续点了开锁又点锁车。
+            // 等 0.9 秒再试（最多 2 次），期间不弹红字、不记失败。
+            let wasBusy = raceMsgs.contains { $0.contains("车机返回 38") }
+            if wasBusy && busy38Retries < 2 {
+                busy38Retries += 1
+                let attempt = busy38Retries
+                let want = raceUnlock
+                let man = !raceAuto
+                log("· 车机正忙（返回 38）→ 0.9 秒后自动重试（第 \(attempt)/2 次）")
+                lastResult = "车机正忙，正在重试…"
+                scheduleBusyRetry(unlock: want, manual: man, attempt: attempt)
+                return
+            }
+            busy38Retries = 0
             Haptic.fail()
             log("✗ 两条通道都没成功（竞速）")
             if raceUnlock {
@@ -6614,8 +6833,15 @@ final class AutoEngine: NSObject, ObservableObject {
         armedKnown = true
         if unlock {
             lastUnlockAt = now
+            busy38Retries = 0
             st.unlockedThisVisit = true
             st.visited = true
+            // 1.68：开锁成功 = 人就在车边（哪怕当时 RSSI 没过门限，是「连上即开」开的）。
+            // 不刷新 lastNearAt 的话，awayLong 可能已经成立，几秒后就把刚开的车又判「离开」锁上，
+            // 再被「自锁后再开」打开 —— 站在车边看它锁了又开。开锁后至少重新计满 awayMs 才判离开。
+            st.lastNearAt = now
+            geoSt.lastNearAt = now
+            st.awayTicks = 0
             beginUnlockWatch(now)
             // 开锁成功 = 新的一次到访开始，断开时允许再锁一次
             lockedForThisVisit = false
@@ -6938,8 +7164,13 @@ final class AutoEngine: NSObject, ObservableObject {
         lastActionUnlock = unlock
         if unlock {
             lastUnlockAt = now
+            busy38Retries = 0
             st.unlockedThisVisit = true
             st.visited = true
+            // 1.68：同 applyRaceSuccess —— 开锁成功即视作「此刻在车边」，重新计离开时间
+            st.lastNearAt = now
+            geoSt.lastNearAt = now
+            st.awayTicks = 0
             beginUnlockWatch(now)
             // 开锁成功 = 新的一次到访开始，断开时允许再锁一次
             lockedForThisVisit = false
@@ -8073,7 +8304,15 @@ final class AutoEngine: NSObject, ObservableObject {
             }
             // 定位不再在这里拉起：1.25 起它完全由 decideAction 按「蓝牙有没有信号」决定，
             // 回前台先催一次连接 —— 连上了就一分钱定位电都不花。
-            ble.ensureConnected()
+            // 1.68：连续连接超时后的冷却期内不重连（人在远处反复切前后台，每次都会白等 10 秒）。
+            let nowT = CarAPI.nowMs()
+            if autoConnectAllowed(nowT) {
+                ble.ensureConnected()
+            } else {
+                let left = max(1, (connectCoolUntil - nowT) / 1000)
+                log("· 蓝牙连接冷却中（还差 \(left)s）→ 这次回前台先不重连")
+                scheduleConnectAfterCool()
+            }
             evaluate("回到前台")
         }
     }
@@ -8176,7 +8415,7 @@ final class AutoEngine: NSObject, ObservableObject {
             return
         }
         logs = Array(lines.suffix(150))
-        log("· 已载入落盘日志 \(lines.count) 行（最多 512KB×2，只显示最后 150 行）")
+        log("· 已载入落盘日志 \(lines.count) 行（长期保留，只显示最后 150 行）")
     }
 
     /// 诊断页「删除落盘日志文件」
@@ -8190,7 +8429,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 生成给 AI 分析用的「使用日记」整份文本。
     ///
     /// 只读取当前状态与落盘日志，不发网络请求、不写文件（写文件由界面在点「分享」时做）。
-    /// - Parameter span: 关键事件的天数：1 今天 / 3 近三天 / 7 近七天 / 0 全部
+    /// - Parameter span: 关键事件的天数：1 今天 / 7 近七天 / 30 近三十天 / 0 全部（长期不限）
     func diaryReport(span: Int) -> String {
         let now = Date()
         let info = Bundle.main.infoDictionary
@@ -8305,6 +8544,7 @@ extension AutoEngine: BleCentralDelegate {
         if c {
             reconnectFails = 0
             nextReconnectAt = 0
+            resetConnectBackoff()
             // 新连接还没读到 RSSI：先标成"没有新鲜值"，
             // 让 nearAssumeByLink 走"连上即视为在附近"那一支
             lastRssiAt = 0
@@ -8521,6 +8761,21 @@ extension AutoEngine: BleCentralDelegate {
         pushWidget(force: !wasKnown || wasArmed != a)
     }
 
+    /// 1.68：10 秒连接超时。连续超时按 30 / 60 / 120 / 240 秒冷却，避免人在远处反复空等。
+    func bleConnectTimedOut(_ b: BleCentral) {
+        let now = CarAPI.nowMs()
+        connectTimeoutStreak += 1
+        let cool: Int64
+        switch connectTimeoutStreak {
+        case 1: cool = 30_000
+        case 2: cool = 60_000
+        case 3: cool = 120_000
+        default: cool = 240_000
+        }
+        connectCoolUntil = now + cool
+        log("· 连续第 \(connectTimeoutStreak) 次连接超时 → 自动重连冷却 \(cool / 1000) 秒（手动操作不受限）")
+    }
+
     func bleDone(_ b: BleCentral, ok: Bool, msg: String) {
         // 竞速里的蓝牙那一路：结果交给竞速判定，不再走「失败就转网络」的老逻辑
         if raceBlePending {
@@ -8567,13 +8822,25 @@ extension AutoEngine: BleCentralDelegate {
                     acting = true
                     netPerform(unlock: pendingUnlock)
                 } else {
+                    let want = pendingUnlock
+                    let man = pendingManual
                     endAction()
                     clearManualDedupe()
-                    Haptic.fail()
-                    log("✗ 蓝牙失败（\(msg)），两条通道都试过了")
-                    Stats.noteFail("蓝牙 \(msg)")
-                    lastResult = msg
-                    if pendingUnlock { clearVisitOnUnlockFail() } else { noteLockFailed(msg) }
+                    // 1.68：车机回 38（忙）→ 稍后自动重试，不当成最终失败
+                    if msg.contains("车机返回 38"), busy38Retries < 2 {
+                        busy38Retries += 1
+                        let attempt = busy38Retries
+                        log("· 车机正忙（返回 38）→ 0.9 秒后自动重试（第 \(attempt)/2 次）")
+                        lastResult = "车机正忙，正在重试…"
+                        scheduleBusyRetry(unlock: want, manual: man, attempt: attempt)
+                    } else {
+                        busy38Retries = 0
+                        Haptic.fail()
+                        log("✗ 蓝牙失败（\(msg)），两条通道都试过了")
+                        Stats.noteFail("蓝牙 \(msg)")
+                        lastResult = msg
+                        if want { clearVisitOnUnlockFail() } else { noteLockFailed(msg) }
+                    }
                 }
             } else {
                 acting = false
@@ -8756,8 +9023,78 @@ struct PressableStyle: ButtonStyle {
     }
 }
 
-/// 主操作按钮（1.60）：去掉渐变和彩色投影。
-/// 开锁 = 唯一实心蓝；锁车 = 中性浅灰底 + 墨色字。
+/// 1.69：自绘极简锁形图标（细线 + 圆角 + 小锁孔），比 SF Symbol 实心锁更轻、更统一。
+///
+/// 在 24×24 网格里画：锁体 14×9.8 圆角矩形，锁梁为半圆弧 + 两条腿，锁孔一枚小圆点。
+/// `open == true` 时锁梁右腿抬起留出缺口，表达「已打开」。
+struct LockGlyph: View {
+    var open: Bool
+    var size: CGFloat = 21
+    /// 线宽（按 24 网格计），默认 2.1 → 在 21pt 上约 1.8pt，和系统细线图标接近。
+    var weight: CGFloat = 2.1
+
+    var body: some View {
+        ZStack {
+            LockShape(open: open)
+                .stroke(style: StrokeStyle(lineWidth: weight * size / 24.0,
+                                           lineCap: .round, lineJoin: .round))
+            LockKeyhole()
+                .fill()
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// 锁体 + 锁梁（只描边）。
+struct LockShape: Shape {
+    var open: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height) / 24.0
+        let ox = rect.midX - 12.0 * s
+        let oy = rect.midY - 12.0 * s
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            return CGPoint(x: ox + x * s, y: oy + y * s)
+        }
+        var p = Path()
+        // 锁体
+        let body = CGRect(x: ox + 5.0 * s, y: oy + 10.4 * s, width: 14.0 * s, height: 9.8 * s)
+        p.addRoundedRect(in: body, cornerSize: CGSize(width: 3.2 * s, height: 3.2 * s))
+        // 锁梁
+        if open {
+            p.move(to: pt(8.4, 10.4))
+            p.addLine(to: pt(8.4, 7.8))
+            p.addArc(center: pt(12.0, 7.8), radius: 3.6 * s,
+                     startAngle: .degrees(180), endAngle: .degrees(360), clockwise: false)
+            p.addLine(to: pt(15.6, 8.7))
+        } else {
+            p.move(to: pt(8.4, 10.6))
+            p.addLine(to: pt(8.4, 7.8))
+            p.addArc(center: pt(12.0, 7.8), radius: 3.6 * s,
+                     startAngle: .degrees(180), endAngle: .degrees(0), clockwise: false)
+            p.addLine(to: pt(15.6, 10.6))
+        }
+        return p
+    }
+}
+
+/// 锁孔：锁体中央的小圆点（实心）。
+struct LockKeyhole: Shape {
+    func path(in rect: CGRect) -> Path {
+        let s = min(rect.width, rect.height) / 24.0
+        let ox = rect.midX - 12.0 * s
+        let oy = rect.midY - 12.0 * s
+        let cx = ox + 12.0 * s
+        let cy = oy + 15.3 * s
+        let r = 1.15 * s
+        return Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
+    }
+}
+
+/// 主操作按钮（1.69 精修）：去掉渐变与投影，用细线自绘锁形图标 + 更松的字距。
+///
+/// - 主按钮（开锁）：实心点缀蓝，白色文字与图标
+/// - 次按钮（锁车）：纸白底 + 1px 细描边 + 墨色文字与图标（暗色下是深灰卡片 + 细描边）
 struct BigButton: View {
     enum Kind { case primary, neutral }
 
@@ -8767,34 +9104,46 @@ struct BigButton: View {
     var enabled: Bool = true
     /// 这一笔正在执行：只在文字旁转个小圈，不整块置灰。
     var busy: Bool = false
+    /// 1.69：传 true / false 就用自绘锁形图标（true 开锁、false 闭锁），忽略 `icon`
+    var lockOpen: Bool? = nil
     let action: () -> Void
 
     private var fg: Color { kind == .primary ? Color.white : UI.text }
-    private var bg: Color { kind == .primary ? UI.accent : UI.cardHi }
+    private var bg: Color { kind == .primary ? UI.accent : UI.card }
 
     var body: some View {
         Button(action: {
             Haptic.tap()
             action()
         }) {
-            HStack(spacing: 8) {
+            HStack(spacing: 9) {
                 if busy {
                     ProgressView()
                         .progressViewStyle(CircularProgressViewStyle(tint: fg))
                         .scaleEffect(0.68)
+                        .frame(width: 21, height: 21)
+                } else if let open = lockOpen {
+                    LockGlyph(open: open, size: 21)
+                        .foregroundColor(fg)
                 } else if !icon.isEmpty {
                     Image(systemName: icon)
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 21, height: 21)
                 }
                 Text(title)
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.system(size: 16.5, weight: .semibold))
+                    .tracking(0.6)
             }
             .foregroundColor(fg)
             .frame(maxWidth: .infinity)
-            .frame(height: 54)
+            .frame(height: 58)
             .background(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(bg)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .stroke(kind == .neutral ? UI.line : Color.clear, lineWidth: 1)
             )
             .opacity(enabled ? 1 : 0.4)
         }
@@ -9765,15 +10114,17 @@ struct MainView: View {
     private var actionBlock: some View {
         HStack(spacing: 10) {
             BigButton(title: (e.acting && e.actingDir == 1) ? "开锁中…" : "开锁",
-                      icon: "lock.open.fill",
+                      icon: "",
                       kind: .primary,
-                      busy: e.acting && e.actingDir == 1) {
+                      busy: e.acting && e.actingDir == 1,
+                      lockOpen: true) {
                 e.manual(unlock: true)
             }
             BigButton(title: (e.acting && e.actingDir == 2) ? "锁车中…" : "锁车",
-                      icon: "lock.fill",
+                      icon: "",
                       kind: .neutral,
-                      busy: e.acting && e.actingDir == 2) {
+                      busy: e.acting && e.actingDir == 2,
+                      lockOpen: false) {
                 e.manual(unlock: false)
             }
         }
@@ -9794,18 +10145,19 @@ struct MainView: View {
                 showEngine = true
             }
             miniButton(title: e.engineBusy == "stop" ? "熄火中…" : "熄火",
-                       icon: "power.circle",
-                       enabled: canNet && e.engineBusy.isEmpty) {
+                       icon: "stop.fill",
+                       enabled: canNet && e.engineBusy.isEmpty,
+                       iconSize: 13) {
                 engineStart = false
                 showEngine = true
             }
             miniButton(title: "网络开锁",
-                       icon: "cloud",
+                       icon: "lock.open",
                        enabled: canNet) {
                 e.netOnly(unlock: true)
             }
             miniButton(title: "网络锁车",
-                       icon: "cloud",
+                       icon: "lock",
                        enabled: canNet) {
                 e.netOnly(unlock: false)
             }
@@ -9826,18 +10178,23 @@ struct MainView: View {
         }
     }
 
-    private func miniButton(title: String, icon: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+    private func miniButton(title: String, icon: String, enabled: Bool,
+                            iconSize: CGFloat = 18,
+                            action: @escaping () -> Void) -> some View {
         Button(action: {
             Haptic.tap()
             action()
         }) {
-            VStack(spacing: 6) {
+            VStack(spacing: 7) {
                 Image(systemName: icon)
-                    .font(.system(size: 17, weight: .medium))
+                    .font(.system(size: iconSize, weight: .regular))
+                    .frame(height: 20)
+                    .foregroundColor(enabled ? UI.text.opacity(0.82) : UI.text.opacity(0.22))
                 Text(title)
                     .font(.system(size: 11))
+                    .tracking(0.2)
+                    .foregroundColor(enabled ? UI.dim : UI.dim.opacity(0.35))
             }
-            .foregroundColor(enabled ? UI.dim : UI.dim.opacity(0.35))
             .frame(maxWidth: .infinity)
             .padding(.vertical, 10)
             .contentShape(Rectangle())
@@ -13769,8 +14126,8 @@ struct DiagView: View {
 struct DiaryView: View {
     @EnvironmentObject var e: AutoEngine
 
-    /// 1 = 今天 / 3 / 7 / 0 = 全部
-    @State private var span = 1
+    /// 1 = 今天 / 7 / 30 / 0 = 全部（1.68 起默认全部，长期记录不限时间）
+    @State private var span = 0
     /// false = 只看关键事件，true = 全部原始日志
     @State private var showAll = false
     @State private var days: [Diary.Day] = []
@@ -13801,7 +14158,6 @@ struct DiaryView: View {
         .onAppear { reload() }
         .onChange(of: span) { _ in reload() }
         .onChange(of: showAll) { _ in reload() }
-        .onChange(of: e.logs.count) { _ in reload() }
         .sheet(item: $shareFile) { f in
             DiaryShareSheet(url: f.url)
         }
@@ -13827,7 +14183,7 @@ struct DiaryView: View {
                 .font(.system(size: 11, weight: .semibold))
                 .tracking(1.1)
                 .foregroundColor(UI.dim)
-            Text("每次开锁、锁车、启动、刷新、车门与连接的变化都会记在这里。要分析时点「复制分析包」，到微信粘贴发给 AI 就行；也可以「分享」成 txt 文件。")
+            Text("每次开锁、锁车、启动、刷新、车门与连接的变化都会记在这里，按月归档、长期保留，不设时间上限。要分析时点「复制分析包」，到微信粘贴发给 AI 就行；也可以「分享」成 txt 文件。")
                 .font(.system(size: 13))
                 .foregroundColor(UI.text.opacity(0.86))
                 .lineSpacing(4)
@@ -13869,7 +14225,7 @@ struct DiaryView: View {
                 }
                 .foregroundColor(toastIsError ? UI.warn : UI.ok)
             } else {
-                Text("包含：版本 / 手机 / 车况快照 / 设置 / \(Diary.spanTitle(span))关键事件 \(eventTotal) 条 / 原始日志最近 \(min(rawCount, 200)) 行")
+                Text("包含：版本 / 手机 / 车况快照 / 设置 / \(Diary.spanTitle(span))关键事件 \(eventTotal) 条 / 原始日志最近 \(min(rawCount, 200)) 行（落盘共 \(rawCount) 行，长期保留）")
                     .font(.system(size: 11))
                     .foregroundColor(UI.dim)
                     .lineSpacing(2)
@@ -13914,8 +14270,8 @@ struct DiaryView: View {
                 .padding(.leading, 2)
             Picker("", selection: $span) {
                 Text("今天").tag(1)
-                Text("近 3 天").tag(3)
                 Text("近 7 天").tag(7)
+                Text("近 30 天").tag(30)
                 Text("全部").tag(0)
             }
             .pickerStyle(SegmentedPickerStyle())
@@ -13929,7 +14285,7 @@ struct DiaryView: View {
             }
             .pickerStyle(SegmentedPickerStyle())
 
-            Text("共 \(total) 条 · 落盘日志 \(rawCount) 行" + (lastDay.isEmpty ? "" : " · 最近记录 \(lastDay)"))
+            Text("共 \(total) 条 · 落盘日志 \(rawCount) 行（长期保留）" + (lastDay.isEmpty ? "" : " · 最近记录 \(Diary.dayTitle(lastDay))"))
                 .font(.system(size: 11))
                 .foregroundColor(UI.dim)
                 .padding(.leading, 2)
@@ -13948,9 +14304,17 @@ struct DiaryView: View {
             if days.isEmpty {
                 emptyBlock
             } else {
+                // 1.68：全部范围可能积累几个月，界面最多展开最近 31 天，避免一次性渲染几千行；
+                // 复制 / 分享的分析包里仍然是全部记录。
                 Card(padding: 14) {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(days) { d in
+                        if days.count > 31 {
+                            Text("界面只展开最近 31 天，前面还有 \(days.count - 31) 天；复制 / 分享的分析包包含全部记录")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(UI.dim)
+                                .padding(.bottom, 6)
+                        }
+                        ForEach(Array(days.prefix(31))) { d in
                             dayBlock(d)
                         }
                     }
@@ -14026,7 +14390,7 @@ struct DiaryView: View {
     }
 
     private var footerNote: some View {
-        Text("日记自动从运行日志整理，不额外耗电、不联网。每次操作车辆或修改设置后，这里会跟着出现新记录。")
+        Text("日记自动从长期运行日志整理，按月保存在本机、不设时间上限，不额外耗电、不联网。每次操作车辆或修改设置后重新进入本页就能看到新记录；只有「运行日志 → 删除落盘日志」才会清空。")
             .font(.system(size: 11))
             .foregroundColor(UI.dim)
             .lineSpacing(2)
