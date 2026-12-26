@@ -2348,6 +2348,23 @@ final class Notify: NSObject {
         }
     }
 
+    /// 车门 / 锁车 / 启动的状态变化（1.64）。
+    ///
+    /// 与自动锁车 / 围栏那些「动作结果」不同，这里是**车辆自己变了**：
+    /// 有人拉开车门、车自己上锁、发动机被启动…… 原版 `SendTcpStatus.checkStatus`
+    /// 对比 `lockst/eng/trunk/dorst/...` 就是干这个的。
+    /// 每条用独立 id，连续变化（开门 → 关门）不会被上一条覆盖。
+    /// - Parameter sound: 只给真正需要人注意的变化出声（开门 / 启动）；上锁、关好、熄火静音。
+    @discardableResult
+    func carChanged(title: String, body: String, sound: Bool) -> Bool {
+        let c = UNMutableNotificationContent()
+        c.title = title
+        c.body = body
+        c.sound = sound ? .default : nil
+        post(id: "sxkc.change." + UUID().uuidString, content: c)
+        return true
+    }
+
     /// 自动锁车成功。
     /// - Parameter distText: 例如「距车 42 米」；算不出距离时传空串
     @discardableResult
@@ -3051,6 +3068,9 @@ final class CarAPI {
         c.mileage = (o["mileage"] as? String) ?? ""
         c.tdt = parseLong((o["tdt"] as? String) ?? "", 0)
         c.sdt = parseLong((o["sdt"] as? String) ?? "", 0)
+        // 1.64：方向角 / 车机信号格（原版语言包：dir 0~359，gsmol 1~4 差/中/良/好，0 无信号）
+        c.dir = Int(num(o["dir"]) ?? -1)
+        c.gsmol = Int(num(o["gsmol"]) ?? -1)
         finish(&c, fetchedAt)
         return c
     }
@@ -3068,6 +3088,8 @@ final class CarAPI {
         c.mileage = lastOf(raw, "mileage")
         c.tdt = parseLong(lastOf(raw, "tdt"), 0)
         c.sdt = parseLong(lastOf(raw, "sdt"), 0)
+        c.dir = Int(parseLong(lastOf(raw, "dir"), -1))
+        c.gsmol = Int(parseLong(lastOf(raw, "gsmol"), -1))
         finish(&c, nowMs())
         return c
     }
@@ -3096,10 +3118,28 @@ final class CarAPI {
         c.armed = armedOfVst(c.vst)
         c.acc = bitOfVst(c.vst, 0x08)
         c.eng = bitOfVst(c.vst, 0x10)
+        if let d = doorOfVst(c.vst) {
+            c.doorValid = true
+            c.doorOpen = d
+        }
         c.speedKph = Int(parseLong(c.speed, 0))
         c.moving = c.speedKph > 0
         c.reportedAt = c.tdt > 0 ? c.tdt * 1000 : fetchedAt
         c.fetchedAt = fetchedAt
+        // 信号格只认 0~4，超范围的当「没给」，不硬画
+        if c.gsmol < 0 || c.gsmol > 4 { c.gsmol = -1 }
+        if c.dir < 0 || c.dir >= 360 { c.dir = -1 }
+    }
+
+    /// 云端 vst 第 1 个字节（索引 0）的低 4 位 = 车门位，与蓝牙状态帧 `body[3]`
+    /// 同源（原版 `parseVstStatus` 对两条路用同一套位表）。
+    ///
+    /// 0 = 四门全关，非 0 = 有车门开着；车机不区分哪一扇，开任意一门所有门一起置 1。
+    /// 长度不足 3 字节时返回 nil —— 宁可显示「车门 —」，也不要把缺字段当成「全关」。
+    static func doorOfVst(_ vst: String) -> Bool? {
+        let b = Hex.to(vst)
+        guard b.count >= 3 else { return nil }
+        return (b[0] & 0x0F) != 0
     }
 
     /// vst 第 3 个字节的 0x20 位 = 已设防。
@@ -3154,6 +3194,14 @@ final class CarAPI {
         var acc = false
         /// 1.30：vst 第 3 字节 0x10 位 = 发动机已启动
         var eng = false
+        /// 1.63：云端 vst 第 1 字节低 4 位 = 车门位（0 = 全关，非 0 = 有门开着）。
+        /// 车机不区分单门 —— 开任意一门就是"全车车门打开"，客户端同样只做布尔。
+        var doorValid = false
+        var doorOpen = false
+        /// 1.64：`lloc.dir` 行驶方向角（0~359°），-1 = 平台没给
+        var dir = -1
+        /// 1.64：`lloc.gsmol` 车机网络信号 1~4（差/中/良/好），0 = 无信号，-1 = 平台没给
+        var gsmol = -1
         var fetchedAt: Int64 = 0
     }
 }
@@ -4637,7 +4685,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1127a"
+    static let buildTag = "b1129a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -4834,6 +4882,22 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 以前这种点击被 `guard !acting` 直接吞掉，界面上什么都没发生。
     private var manualQueued: Bool? = nil
     private var manualQueuedAt: Int64 = 0
+
+    // MARK: 状态变化提醒（1.64）
+
+    /// 上一次的基准。首次收到任何一侧的数据只记下来，不提醒。
+    private var chgReady = false
+    private var chgArmed: Bool?
+    private var chgDoor: Bool?
+    /// 0 熄火 / 1 ACC 通电 / 2 已启动
+    private var chgEngCat: Int?
+    /// 最近一帧蓝牙状态帧的时刻：云端快照比它旧时不让云端插嘴
+    private var chgBleAt: Int64 = 0
+    /// 最近一条提醒的指纹与时刻：15 秒内同样的不重复弹
+    private var chgLastKey = ""
+    private var chgLastAt: Int64 = 0
+    /// 最近一次发启动 / 熄火指令的时刻：自己点的结果不重复提醒
+    private var engineCmdAt: Int64 = 0
 
     private var pendingUnlock = false
     private var pendingChannel = 0
@@ -5166,6 +5230,14 @@ final class AutoEngine: NSObject, ObservableObject {
         netRetried = false
         netPendAt = 0
         netUnconfirmed = false
+        chgReady = false
+        chgArmed = nil
+        chgDoor = nil
+        chgEngCat = nil
+        chgBleAt = 0
+        chgLastKey = ""
+        chgLastAt = 0
+        engineCmdAt = 0
         doorWaitUntil = 0
         whyText = ""
         lastResult = ""
@@ -5715,6 +5787,7 @@ final class AutoEngine: NSObject, ObservableObject {
             return
         }
         log("▶ \(start ? "一键启动" : "熄火")")
+        engineCmdAt = CarAPI.nowMs()
         acting = true
         engineBusy = start ? "start" : "stop"
         ensureSession { ok in
@@ -7264,6 +7337,15 @@ final class AutoEngine: NSObject, ObservableObject {
                                  at: c.reportedAt > 0 ? c.reportedAt : c.fetchedAt,
                                  kph: Double(c.speedKph))
         updateVehState(acc: c.acc, eng: c.eng, speedKph: c.speedKph)
+        applyCloudDoor(c)
+        // 1.64：车门 / 锁车 / 启动 变化提醒。云端状态可能是几分钟前的快照，
+        // 只有「车机最近 3 分钟内真上报过」（sdt）才拿去比变化，免得拿旧状态误报。
+        let nowSec = CarAPI.nowMs() / 1000
+        if c.sdt > 0 && nowSec - c.sdt <= 180 {
+            trackChanges(src: "云端", armed: c.armed,
+                         door: c.doorValid ? c.doorOpen : nil,
+                         acc: c.acc, eng: c.eng)
+        }
         checkBatteryLow(c.volt)
         resolvePlace(c)
         if c.reportedAt > 0 {
@@ -7273,6 +7355,137 @@ final class AutoEngine: NSObject, ObservableObject {
             applyArmed(c.armed)
             // 网络状态是权威的，可直接用来核实蓝牙回执
             checkVerify(now: CarAPI.nowMs())
+        }
+    }
+
+    /// 1.63：蓝牙断开时，用云端状态里的门位兜底显示。
+    ///
+    /// 只改显示字段（doorShown / doorText / doorAlert），**不写** doorKnown /
+    /// doorOpen / doorMs —— 那三个是「门没关好不锁车」闸门的依据，而云端门位
+    /// 是车机上一次上报的快照（车停着可隔几分钟才更新），拿它拦锁车有可能把车
+    /// 一直拦在未锁状态。蓝牙连着时以 3 秒状态帧为准，这里不插手。
+    private func applyCloudDoor(_ c: CarAPI.Car) {
+        guard c.doorValid, !ble.isConnected else { return }
+        let open = c.doorOpen
+        let changed = !doorShown || doorAlert != open
+        doorShown = true
+        doorAlert = open
+        doorText = "车门：" + (open ? "有门开着" : "全关")
+        if changed {
+            log("· 云端门位 → " + (open ? "有车门开着（全车）" : "四门全关"))
+        }
+    }
+
+    /// 1.64：车门 / 锁车 / 启动 的变化统一从这里过。
+    ///
+    /// 蓝牙 3 秒状态帧和云端快照各喂一次；哪一位翻了就发一条本地通知并记日志
+    /// （对应原版 `SendTcpStatus.checkStatus` 对 `lockst/eng/trunk/dorst` 的比对）。
+    /// 几条边界：
+    /// - 首次只记基准不提醒（刚打开 App 不该连弹「已锁车」）；
+    /// - 自己刚点过的开锁 / 锁车 / 启停 20 秒内不重复提醒（界面与回执已有反馈，
+    ///   自动锁车也有自己的通知）；
+    /// - 蓝牙帧每 3 秒来着时，云端快照可能比它旧，不让云端插嘴；
+    /// - 同一句 15 秒内不重复弹（两个来源来回抖时防刷屏）。
+    /// - `acc/eng` 传 nil 表示这一路没带电源位（蓝牙帧 body[5] 的 0x18 全 0 时不可信）。
+    private func trackChanges(src: String, armed: Bool?, door: Bool?, acc: Bool?, eng: Bool?) {
+        let now = CarAPI.nowMs()
+        if src == "蓝牙" {
+            chgBleAt = now
+        } else if now - chgBleAt < 15_000 {
+            return
+        }
+        let cat: Int?
+        if acc == nil && eng == nil {
+            cat = nil
+        } else {
+            cat = (eng ?? false) ? 2 : ((acc ?? false) ? 1 : 0)
+        }
+        if !chgReady {
+            chgReady = true
+            if let a = armed { chgArmed = a }
+            if let d = door { chgDoor = d }
+            if let c = cat { chgEngCat = c }
+            return
+        }
+
+        var notes: [(String, String, Bool)] = []   // 标题 / 副文 / 是否出声
+        var skipped: [String] = []
+
+        if let d = door {
+            if let old = chgDoor, old != d {
+                if d {
+                    notes.append(("车门被打开", src + "上报：有车门开着", true))
+                } else {
+                    notes.append(("车门已全部关闭", src + "上报：四门全关", false))
+                }
+            }
+            chgDoor = d
+        }
+        if let a = armed {
+            if let old = chgArmed, old != a {
+                let own = now - max(lastUnlockAt, lastLockAt) < 20_000
+                if own {
+                    skipped.append(a ? "已上锁" : "已解锁")
+                } else if a {
+                    notes.append(("车辆已上锁", src + "上报：车锁已设防", false))
+                } else {
+                    notes.append(("车辆已解锁", src + "上报：车锁未设防", false))
+                }
+            }
+            chgArmed = a
+        }
+        if let c = cat {
+            if let old = chgEngCat {
+                if old != c {
+                    let own = engineCmdAt > 0 && now - engineCmdAt < 25_000
+                    var title = ""
+                    var body = src + "上报："
+                    switch (old, c) {
+                    case (_, 2):
+                        title = "车辆已启动"
+                        body += "发动机已启动"
+                    case (2, 1):
+                        title = "车辆已熄火"
+                        body += "发动机已停，ACC 仍通电"
+                    case (2, 0), (1, 0):
+                        title = (old == 2) ? "车辆已熄火" : "车辆已断电"
+                        body += "已熄火断电"
+                    case (0, 1):
+                        title = "车辆已通电"
+                        body += "ACC 已打开，发动机未启动"
+                    default:
+                        break
+                    }
+                    if !title.isEmpty {
+                        if own {
+                            skipped.append(title)
+                        } else {
+                            notes.append((title, body, c == 2))
+                        }
+                    }
+                }
+            }
+            chgEngCat = c
+        }
+
+        for s in skipped {
+            log("· 状态变化：\(s)（本机刚下过指令，不重复提醒）")
+        }
+        guard !notes.isEmpty else { return }
+        for n in notes {
+            log("· 状态变化：\(n.0)（\(src)）")
+        }
+        guard store.notifyEnabled else { return }
+        let key = notes.map { $0.0 }.joined(separator: "|")
+        if key == chgLastKey && now - chgLastAt < 15_000 { return }
+        chgLastKey = key
+        chgLastAt = now
+        if notes.count == 1 {
+            _ = Notify.shared.carChanged(title: notes[0].0, body: notes[0].1, sound: notes[0].2)
+        } else {
+            _ = Notify.shared.carChanged(title: "车辆状态变化",
+                                         body: notes.map { $0.0 }.joined(separator: " · "),
+                                         sound: notes.contains { $0.2 })
         }
     }
 
@@ -7948,6 +8161,12 @@ extension AutoEngine: BleCentralDelegate {
             bleEng = (body[5] & 0x10) != 0
             updateVehState(acc: bleAcc, eng: bleEng, speedKph: car?.speedKph ?? 0)
         }
+
+        // 1.64：每帧都过一次变化检测（3 秒一帧，比云端快）；电源位全 0 时不当「熄火」用
+        let armedNow = Frame.armedOfStatusBody(body)
+        let pwrValid = body.count > 5 && (body[5] & 0x18) != 0
+        trackChanges(src: "蓝牙", armed: armedNow, door: open,
+                     acc: pwrValid ? bleAcc : nil, eng: pwrValid ? bleEng : nil)
 
         guard changed else { return }
         doorText = "车门：" + (open ? "有门开着" : "全关")
@@ -8783,9 +9002,85 @@ struct MainView: View {
         return t
     }
 
+    // MARK: 1.64 车况读数（电压 / 温度 / 车速）与方向 / 车机信号
+
+    /// 云端最后一次状态里的车速。> 0 才算在行驶（停车时车机 speed=0）。
+    private var liveSpeed: Int { return max(0, e.car?.speedKph ?? 0) }
+
+    /// 电压：车机给的是「伏 × 10」（实测 136 → 13.6 V）；已是小数就原样；
+    /// 30~100 是量纲不明，不硬猜（同 Android 1.14 的口径）。
+    private var voltValue: String {
+        guard let raw = e.car?.volt.trimmingCharacters(in: .whitespaces),
+              let v = Double(raw), v > 0 else { return "" }
+        if v >= 30 && v < 300 { return String(format: "%.1f", v / 10) }
+        if v >= 300 { return "" }
+        return String(format: "%.1f", v)
+    }
+
+    private var tempValue: String {
+        guard let raw = e.car?.temp.trimmingCharacters(in: .whitespaces),
+              let t = Double(raw), t > -60, t < 100 else { return "" }
+        return t == t.rounded() ? String(format: "%.0f", t) : String(format: "%.1f", t)
+    }
+
+    /// 行驶方向八方位文字；平台没给（-1）就是 nil。停车时方向无意义，只在行驶时显示。
+    private var dirText: String? {
+        guard let c = e.car, c.dir >= 0, c.dir < 360 else { return nil }
+        let names = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
+        let i = Int((Double(c.dir) + 22.5) / 45.0) % 8
+        return names[i]
+    }
+
+    /// 车机网络信号格：gsmol 1~4（差/中/良/好），0 = 无信号，-1 = 平台没给（不显示）
+    private var signalLevel: Int? {
+        guard let c = e.car, c.gsmol >= 0 else { return nil }
+        return min(4, c.gsmol)
+    }
+
+    /// 状态大字右侧的读数（1.64）：行驶时显示车速；停车时显示电压 / 温度。
+    /// 云端还没数据时什么都不占位，保持原来的留白。
+    @ViewBuilder
+    private var heroReadout: some View {
+        if liveSpeed > 0 {
+            heroStat(String(liveSpeed), "km/h", "车速")
+        } else if !voltValue.isEmpty || !tempValue.isEmpty {
+            HStack(alignment: .top, spacing: 16) {
+                if !voltValue.isEmpty { heroStat(voltValue, "V", "电压") }
+                if !tempValue.isEmpty { heroStat(tempValue, "°C", "温度") }
+            }
+        }
+    }
+
+    private func heroStat(_ value: String, _ unit: String, _ label: String) -> some View {
+        VStack(alignment: .trailing, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(value)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundColor(UI.text)
+                Text(unit)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(UI.dim)
+            }
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundColor(UI.dim)
+        }
+    }
+
+    private func signalBars(_ level: Int) -> some View {
+        HStack(alignment: .bottom, spacing: 2) {
+            ForEach(0..<4, id: \.self) { i in
+                RoundedRectangle(cornerRadius: 1, style: .continuous)
+                    .fill(i < level ? UI.dim : UI.dim.opacity(0.26))
+                    .frame(width: 3, height: CGFloat(5 + i * 3))
+            }
+        }
+        .frame(height: 14, alignment: .bottom)
+        .accessibilityLabel("车机信号 \(level) 格")
+    }
+
     /// 状态大字下面的一行：车名 · 车况 · 门位
-    private var subLine: String {
-        let name = e.devName.isEmpty ? "未绑定车辆" : e.devName
+    private var subLine: String {        let name = e.devName.isEmpty ? "未绑定车辆" : e.devName
         let veh = e.vehStateShown ? e.vehStateText : "车况未知"
         let door = e.doorShown ? (e.doorAlert ? "车门开着" : "车门全关") : "车门 —"
         return "\(name) · \(veh) · \(door)"
@@ -8841,12 +9136,31 @@ struct MainView: View {
 
     private var heroBlock: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text("当前状态")
-                .font(.system(size: 11, weight: .semibold))
-                .tracking(1.1)
-                .foregroundColor(UI.dim)
+            // 1.64：标题行右侧放「方向 + 车机信号格」（数据来自云端 lloc.dir / lloc.gsmol）
+            HStack(spacing: 8) {
+                Text("当前状态")
+                    .font(.system(size: 11, weight: .semibold))
+                    .tracking(1.1)
+                    .foregroundColor(UI.dim)
+                Spacer(minLength: 6)
+                if liveSpeed > 0 {
+                    if let d = dirText {
+                        HStack(spacing: 3) {
+                            Image(systemName: "location.north.fill")
+                                .font(.system(size: 9, weight: .bold))
+                                .rotationEffect(.degrees(Double(e.car?.dir ?? 0)))
+                            Text(d)
+                                .font(.system(size: 11, weight: .medium))
+                        }
+                        .foregroundColor(UI.dim)
+                    }
+                }
+                if let lv = signalLevel {
+                    signalBars(lv)
+                }
+            }
 
-            HStack(spacing: 11) {
+            HStack(alignment: .center, spacing: 11) {
                 Circle()
                     .fill(armedColor)
                     .frame(width: 9, height: 9)
@@ -8855,6 +9169,8 @@ struct MainView: View {
                     .font(.system(size: 38, weight: .bold))
                     .tracking(-0.6)
                     .foregroundColor(UI.text)
+                Spacer(minLength: 6)
+                heroReadout
             }
             .padding(.top, 9)
 
@@ -9458,7 +9774,7 @@ struct SettingsView: View {
                         hairline
                     }
                     ToggleRow(title: "通知与震动",
-                              hint: "自动锁车发通知，开锁轻震；连续 3 次锁不上强提醒",
+                              hint: "自动锁车、车门开关、上锁解锁、启动熄火的变化都发通知；开锁轻震",
                               isOn: Binding(get: { e.notifyEnabled }, set: { e.setNotify($0) }))
                     hairline
                     ToggleRow(title: "门没关好不锁车",
