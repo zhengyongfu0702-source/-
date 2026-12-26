@@ -1649,6 +1649,212 @@ final class RunLog {
 
 
 // ==========================================================================
+//  SXKC/Core/Diary.swift  ——  使用日记：整理给 AI 的分析包
+// ==========================================================================
+
+/// 1.67：使用日记（给 AI 分析用的整理层）。
+///
+/// 不另存一份数据：`AutoEngine.log` 每次都会经 `RunLog` 落盘（一行
+/// `MM-dd HH:mm:ss  内容`），日记只是把这些行按天分组、筛出关键事件，
+/// 再由 `AutoEngine.diaryReport(span:)` 拼成一份可直接粘贴给 AI 的文本。
+/// 不联网、不上传，只有用户点「复制」或「分享」时内容才离开手机。
+enum Diary {
+
+    /// 一条落盘日志拆出来的结构
+    struct Entry: Identifiable {
+        let id = UUID()
+        let day: String     // "12-26"
+        let time: String    // "14:20:00"
+        let text: String    // 正文（不带日期时间）
+        let raw: String     // 原始整行
+    }
+
+    /// 按天分组后的一天
+    struct Day: Identifiable {
+        let day: String
+        let entries: [Entry]
+        var id: String { return day }
+    }
+
+    // MARK: 时间
+
+    static func mmdd(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd"
+        return f.string(from: date)
+    }
+
+    static func fileStamp(_ date: Date = Date()) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyyMMdd_HHmmss"
+        return f.string(from: date)
+    }
+
+    /// Unix 秒 → "12-26 14:20"（0 或负数给「—」）
+    static func stamp(_ sec: Int64) -> String {
+        guard sec > 0 else { return "—" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(sec)))
+    }
+
+    /// 最近 N 天（含今天）的 "MM-dd" 集合；N = 0 表示不限制
+    static func recentDaySet(_ n: Int, now: Date = Date()) -> Set<String> {
+        guard n > 0 else { return [] }
+        var set = Set<String>()
+        let cal = Calendar(identifier: .gregorian)
+        for i in 0..<n {
+            if let d = cal.date(byAdding: .day, value: -i, to: now) {
+                set.insert(mmdd(d))
+            }
+        }
+        return set
+    }
+
+    static func dayTitle(_ day: String) -> String {
+        let today = mmdd(Date())
+        let yesterday = mmdd(Date().addingTimeInterval(-86400))
+        if day == today { return day + " · 今天" }
+        if day == yesterday { return day + " · 昨天" }
+        return day
+    }
+
+    static func spanTitle(_ n: Int) -> String {
+        switch n {
+        case 1: return "今天"
+        case 3: return "近 3 天"
+        case 7: return "近 7 天"
+        default: return "全部"
+        }
+    }
+
+    // MARK: 解析
+
+    private static func isDigit(_ c: Character) -> Bool {
+        return c >= "0" && c <= "9"
+    }
+
+    private static func isTime(_ a: [Character], _ i: Int) -> Bool {
+        guard i + 8 <= a.count else { return false }
+        return isDigit(a[i]) && isDigit(a[i + 1]) && a[i + 2] == ":" &&
+               isDigit(a[i + 3]) && isDigit(a[i + 4]) && a[i + 5] == ":" &&
+               isDigit(a[i + 6]) && isDigit(a[i + 7])
+    }
+
+    /// 把 `RunLog.readAll()` 的文本拆成条目。
+    ///
+    /// 落盘格式：`12-26 14:20:00  14:20:00 ▶ 手动刷新…`
+    /// （外层 `MM-dd HH:mm:ss` 是 RunLog 加的，内层 `HH:mm:ss` 是 log 带的）。
+    /// 也兼容只有外层时间的行；`=====` 分段标题跳过。
+    static func parse(_ rawText: String) -> [Entry] {
+        var out: [Entry] = []
+        for raw in rawText.split(separator: "\n", omittingEmptySubsequences: true) {
+            let line = String(raw)
+            if line.hasPrefix("=") { continue }
+            let a = Array(line)
+            if a.count < 14 { continue }
+            guard isDigit(a[0]), isDigit(a[1]), a[2] == "-", isDigit(a[3]), isDigit(a[4]) else { continue }
+            let day = String(a[0..<5])
+            var i = 5
+            while i < a.count && a[i] == " " { i += 1 }
+            guard i + 8 <= a.count, isTime(a, i) else { continue }
+            let time = String(a[i..<(i + 8)])
+            i += 8
+            while i < a.count && a[i] == " " { i += 1 }
+            // 跳过内层的 HH:mm:ss（写日志时带的那一个）
+            if i + 8 <= a.count && isTime(a, i) {
+                i += 8
+                while i < a.count && a[i] == " " { i += 1 }
+            }
+            guard i < a.count else { continue }
+            let text = String(a[i...])
+            if text.isEmpty { continue }
+            out.append(Entry(day: day, time: time, text: text, raw: line))
+        }
+        return out
+    }
+
+    // MARK: 关键事件
+
+    /// 值得进「关键事件」的行。宁可稍宽，也别漏掉自动开锁/锁车失败这种现场。
+    static func isEvent(_ s: String) -> Bool {
+        let keys = ["✓", "✗", "⚠", "▶", "◇", "状态变化", "自动锁车", "自动开锁", "连上即开",
+                    "罚站", "超时", "失败", "成功", "锁车", "开锁", "启动", "熄火",
+                    "已连接", "断开", "车门", "刷新", "登录", "退出登录", "围栏", "洗车", "代客"]
+        for k in keys where s.contains(k) { return true }
+        return false
+    }
+
+    /// 分组。最新的一天排在前面；`recentDays > 0` 时只保留最近 N 个自然日内的条目。
+    static func days(from entries: [Entry], eventsOnly: Bool, recentDays: Int,
+                     now: Date = Date()) -> [Day] {
+        let allow = recentDaySet(recentDays, now: now)
+        var order: [String] = []
+        var bucket: [String: [Entry]] = [:]
+        for e in entries {
+            if eventsOnly && !isEvent(e.text) { continue }
+            if recentDays > 0 && !allow.contains(e.day) { continue }
+            if bucket[e.day] == nil {
+                bucket[e.day] = []
+                order.append(e.day)
+            }
+            bucket[e.day]?.append(e)
+        }
+        // 落盘顺序就是时间顺序（先 run.1.log 再 run.log），倒序让最新的一天在最上面
+        return order.reversed().map { d in Day(day: d, entries: bucket[d] ?? []) }
+    }
+
+    // MARK: 报告
+
+    /// 生成给 AI 的分析包。`header` 由 AutoEngine 提供（版本、设备、车况快照、设置）。
+    static func report(header: String, rawText: String, recentDays: Int, rawTail: Int) -> String {
+        let all = parse(rawText)
+        let evDays = days(from: all, eventsOnly: true, recentDays: recentDays)
+        let evCount = evDays.reduce(0) { $0 + $1.entries.count }
+        var out = header
+        if !out.hasSuffix("\n") { out += "\n" }
+        out += "\n════ 使用日记 · 关键事件（\(spanTitle(recentDays))，共 \(evCount) 条）════\n"
+        if evDays.isEmpty {
+            out += "（\(spanTitle(recentDays))还没有记录）\n"
+        } else {
+            for d in evDays {
+                out += "▼ \(d.day)（\(d.entries.count) 条）\n"
+                for e in d.entries {
+                    out += "\(e.time)  \(e.text)\n"
+                }
+            }
+        }
+        let tail = rawTail > 0 ? Array(all.suffix(rawTail)) : []
+        out += "\n════ 原始运行日志（最近 \(tail.count) 行，落盘共 \(all.count) 行）════\n"
+        if tail.isEmpty {
+            out += "（还没有落盘日志）\n"
+        } else {
+            for e in tail {
+                out += "\(e.day) \(e.time)  \(e.text)\n"
+            }
+        }
+        out += "\n（说明：时间均为手机本地时间；日志里「▶」是人工或自动动作开始，「✓ / ✗」是结果，「⚠」是提醒。）\n"
+        return out
+    }
+
+    /// 写到临时目录，给系统分享面板用；返回 nil 表示失败。
+    static func writeTemp(_ text: String) -> URL? {
+        let dir = FileManager.default.temporaryDirectory
+        let url = dir.appendingPathComponent("五菱控车_使用日记_\(fileStamp()).txt")
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
+        }
+    }
+}
+
+
+// ==========================================================================
 //  SXKC/Core/Stats.swift  ——  罚站率统计
 // ==========================================================================
 
@@ -4685,7 +4891,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1131a"
+    static let buildTag = "b1132a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -7979,6 +8185,63 @@ final class AutoEngine: NSObject, ObservableObject {
         log("· 落盘日志已清空")
     }
 
+    // MARK: 使用日记（1.67）
+
+    /// 生成给 AI 分析用的「使用日记」整份文本。
+    ///
+    /// 只读取当前状态与落盘日志，不发网络请求、不写文件（写文件由界面在点「分享」时做）。
+    /// - Parameter span: 关键事件的天数：1 今天 / 3 近三天 / 7 近七天 / 0 全部
+    func diaryReport(span: Int) -> String {
+        let now = Date()
+        let info = Bundle.main.infoDictionary
+        let v = (info?["CFBundleShortVersionString"] as? String) ?? "?"
+        let b = (info?["CFBundleVersion"] as? String) ?? "?"
+        let dev = UIDevice.current
+
+        var h = ""
+        h += "【五菱控车 · 使用日记（发给 AI 分析）】\n"
+        h += "导出时间：\(CarAPI.fmt("yyyy-MM-dd HH:mm:ss", now))\n"
+        h += "版本：v\(v) (\(b)) · \(AutoEngine.buildTag)\n"
+        h += "手机：\(dev.model) · \(dev.systemName) \(dev.systemVersion)\n"
+        h += "账号：\(accountText.isEmpty ? "未登录" : accountText)"
+        if !devName.isEmpty { h += " · 车辆：\(devName)" }
+        h += "\n"
+        h += "状态：\(signedIn ? "已登录" : "未登录") · 自动模式\(running ? "开" : "关")"
+        h += " · 蓝牙\(connected ? "已连接" : "未连接")"
+        if connected { h += "（RSSI \(rssi) dBm）" }
+        h += " · 通道：\(Logic.modeName(chMode))\n"
+        let arm = armedKnown ? (armed ? "已锁车" : "未锁车") : "未知"
+        let door = doorShown ? (doorAlert ? "有车门开着" : "车门全关") : "未知"
+        let veh = vehStateShown ? vehStateText : "未知"
+        h += "车锁：\(arm) · 车门：\(door) · 车况：\(veh)\n"
+        if let c = car {
+            var f: [String] = []
+            f.append("电压 " + (c.volt.isEmpty ? "—" : c.volt))
+            f.append("温度 " + (c.temp.isEmpty ? "—" : c.temp))
+            f.append("车速 \(c.speedKph) km/h")
+            f.append("车机信号 " + (c.gsmol >= 0 ? "\(c.gsmol)/4" : "—"))
+            f.append("方向 " + (c.dir >= 0 ? "\(c.dir)°" : "—"))
+            f.append("车机最后上报 " + Diary.stamp(c.sdt))
+            f.append("定位时间 " + Diary.stamp(c.tdt))
+            h += "车况读数：" + f.joined(separator: " · ") + "\n"
+        } else {
+            h += "车况读数：尚未拿到云端状态\n"
+        }
+        if !distText.isEmpty { h += "距离：\(distText)\n" }
+        if !placeText.isEmpty { h += "位置：\(placeText)\n" }
+        if !whyText.isEmpty { h += "当前判断：\(whyText)\n" }
+        if !lastResult.isEmpty { h += "最近操作结果：\(lastResult)\n" }
+        if !refreshNote.isEmpty { h += "最近刷新结论：\(refreshNote)\n" }
+        if !statsText.isEmpty { h += "开锁表现：\(statsText)\n" }
+        if !washText.isEmpty { h += "洗车 / 代客：\(washText)\n" }
+        h += "设置：门限 \(store.thr) dBm · 离开锁车 \(store.awaySeconds) 秒 · 自动模式总开关 \(store.autoOn ? "开" : "关")"
+        h += " · 自动解锁 \(store.autoUnlock ? "开" : "关") · 自动锁车 \(store.autoLock ? "开" : "关")"
+        h += " · 自锁后再开 \(selfUnlockOn ? "开" : "关")（等 \(Int(selfUnlockSec)) 秒）"
+        h += " · 通知 \(store.notifyEnabled ? "开" : "关") · 电子围栏 \(fenceEnabled ? "开" : "关")\n"
+        return Diary.report(header: h, rawText: RunLog.shared.readAll(),
+                            recentDays: span, rawTail: 200)
+    }
+
     // MARK: 诊断页
 
     func startDiagScan() {
@@ -10036,6 +10299,13 @@ struct SettingsView: View {
                     NavigationLink(destination: StatsSettingsView().environmentObject(e)) {
                         NavRow(icon: "chart.bar",
                                title: "开锁表现", value: "罚站率 / 通道")
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    hairline
+                    NavigationLink(destination: DiaryView().environmentObject(e)) {
+                        NavRow(icon: "book.closed",
+                               title: "使用日记",
+                               value: "给 AI 分析")
                     }
                     .buttonStyle(PlainButtonStyle())
                     hairline
@@ -13485,6 +13755,301 @@ struct DiagView: View {
             }
         }
     }
+}
+
+
+// ==========================================================================
+//  SXKC/UI/DiaryView.swift  ——  使用日记页
+// ==========================================================================
+
+/// 1.67：使用日记页。
+///
+/// 把落盘运行日志整理成「关键事件 + 原始日志」，一键复制或分享成 txt 给 AI 分析。
+/// 入口：设置 → 更多 → 使用日记。
+struct DiaryView: View {
+    @EnvironmentObject var e: AutoEngine
+
+    /// 1 = 今天 / 3 / 7 / 0 = 全部
+    @State private var span = 1
+    /// false = 只看关键事件，true = 全部原始日志
+    @State private var showAll = false
+    @State private var days: [Diary.Day] = []
+    @State private var total = 0
+    @State private var eventTotal = 0
+    @State private var rawCount = 0
+    @State private var lastDay = ""
+    @State private var toast = ""
+    @State private var toastIsError = false
+    @State private var toastSeq = 0
+    @State private var shareFile: DiaryShareFile? = nil
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                introBlock
+                actionBlock
+                filterBlock
+                listBlock
+                footerNote
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 30)
+        }
+        .background(UI.bg.ignoresSafeArea())
+        .navigationTitle("使用日记")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { reload() }
+        .onChange(of: span) { _ in reload() }
+        .onChange(of: showAll) { _ in reload() }
+        .onChange(of: e.logs.count) { _ in reload() }
+        .sheet(item: $shareFile) { f in
+            DiaryShareSheet(url: f.url)
+        }
+    }
+
+    // MARK: 数据
+
+    private func reload() {
+        let all = Diary.parse(RunLog.shared.readAll())
+        rawCount = all.count
+        lastDay = all.last?.day ?? ""
+        let ev = Diary.days(from: all, eventsOnly: true, recentDays: span)
+        eventTotal = ev.reduce(0) { $0 + $1.entries.count }
+        days = Diary.days(from: all, eventsOnly: !showAll, recentDays: span)
+        total = days.reduce(0) { $0 + $1.entries.count }
+    }
+
+    // MARK: 说明
+
+    private var introBlock: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            Text("自动收集")
+                .font(.system(size: 11, weight: .semibold))
+                .tracking(1.1)
+                .foregroundColor(UI.dim)
+            Text("每次开锁、锁车、启动、刷新、车门与连接的变化都会记在这里。要分析时点「复制分析包」，到微信粘贴发给 AI 就行；也可以「分享」成 txt 文件。")
+                .font(.system(size: 13))
+                .foregroundColor(UI.text.opacity(0.86))
+                .lineSpacing(4)
+            HStack(alignment: .top, spacing: 6) {
+                Image(systemName: "lock.shield")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(UI.dim)
+                    .padding(.top, 1)
+                Text("只保存在本机，点复制或分享才会离开手机；分析包含车辆位置与运行日志，不含密码。")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                    .lineSpacing(2)
+            }
+        }
+        .padding(.top, 14)
+        .padding(.horizontal, 2)
+    }
+
+    // MARK: 操作
+
+    private var actionBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                BigButton(title: "复制分析包", icon: "doc.on.doc") {
+                    copyReport()
+                }
+                BigButton(title: "分享 / 存文件", icon: "square.and.arrow.up", kind: .neutral) {
+                    shareReport()
+                }
+            }
+            if !toast.isEmpty {
+                HStack(alignment: .top, spacing: 5) {
+                    Image(systemName: toastIsError ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                    Text(toast)
+                        .font(.system(size: 12, weight: .medium))
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .foregroundColor(toastIsError ? UI.warn : UI.ok)
+            } else {
+                Text("包含：版本 / 手机 / 车况快照 / 设置 / \(Diary.spanTitle(span))关键事件 \(eventTotal) 条 / 原始日志最近 \(min(rawCount, 200)) 行")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                    .lineSpacing(2)
+            }
+        }
+        .padding(.top, 18)
+    }
+
+    private func copyReport() {
+        let text = e.diaryReport(span: span)
+        UIPasteboard.general.string = text
+        Haptic.ok()
+        showToast("已复制 \(text.count) 字，去微信粘贴给 AI 分析就行", bad: false)
+    }
+
+    private func shareReport() {
+        let text = e.diaryReport(span: span)
+        guard let url = Diary.writeTemp(text) else {
+            Haptic.fail()
+            showToast("生成文件失败，先点「复制分析包」", bad: true)
+            return
+        }
+        Haptic.tap()
+        shareFile = DiaryShareFile(url: url)
+    }
+
+    private func showToast(_ s: String, bad: Bool) {
+        toast = s
+        toastIsError = bad
+        toastSeq += 1
+        let seq = toastSeq
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+            if toastSeq == seq { toast = "" }
+        }
+    }
+
+    // MARK: 筛选
+
+    private var filterBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionTitle(text: "范围")
+                .padding(.leading, 2)
+            Picker("", selection: $span) {
+                Text("今天").tag(1)
+                Text("近 3 天").tag(3)
+                Text("近 7 天").tag(7)
+                Text("全部").tag(0)
+            }
+            .pickerStyle(SegmentedPickerStyle())
+
+            Picker("", selection: Binding(
+                get: { showAll ? 1 : 0 },
+                set: { showAll = ($0 == 1) }
+            )) {
+                Text("关键事件").tag(0)
+                Text("全部日志").tag(1)
+            }
+            .pickerStyle(SegmentedPickerStyle())
+
+            Text("共 \(total) 条 · 落盘日志 \(rawCount) 行" + (lastDay.isEmpty ? "" : " · 最近记录 \(lastDay)"))
+                .font(.system(size: 11))
+                .foregroundColor(UI.dim)
+                .padding(.leading, 2)
+        }
+        .padding(.top, 24)
+    }
+
+    // MARK: 列表
+
+    private var listBlock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            SectionTitle(text: showAll ? "全部日志" : "关键事件")
+                .padding(.top, 24)
+                .padding(.bottom, 8)
+                .padding(.leading, 2)
+            if days.isEmpty {
+                emptyBlock
+            } else {
+                Card(padding: 14) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        ForEach(days) { d in
+                            dayBlock(d)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private var emptyBlock: some View {
+        VStack(spacing: 6) {
+            Text(span == 1 ? "今天还没有记录" : "这段时间还没有记录")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(UI.text)
+            Text(lastDay.isEmpty ? "打开自动模式用一用，事件会自动收进来"
+                  : "最近一次记录在 \(lastDay)，可以切到「全部」看看")
+                .font(.system(size: 11.5))
+                .foregroundColor(UI.dim)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 26)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous).fill(UI.card)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(UI.line, lineWidth: 1)
+        )
+    }
+
+    private func dayBlock(_ d: Diary.Day) -> some View {
+        let cap = 160
+        let lines = Array(d.entries.suffix(cap))
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text(Diary.dayTitle(d.day))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(UI.text)
+                Spacer(minLength: 0)
+                Text("\(d.entries.count) 条")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+            }
+            .padding(.top, 6)
+            .padding(.bottom, 4)
+            if d.entries.count > cap {
+                Text("只显示最后 \(cap) 条，前面还有 \(d.entries.count - cap) 条")
+                    .font(.system(size: 10))
+                    .foregroundColor(UI.dim)
+                    .padding(.bottom, 4)
+            }
+            ForEach(lines) { en in
+                HStack(alignment: .top, spacing: 8) {
+                    Text(en.time)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(UI.dim)
+                    Text(en.text)
+                        .font(.system(size: 11.5))
+                        .foregroundColor(lineColor(en.text))
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private func lineColor(_ s: String) -> Color {
+        if s.contains("✗") { return UI.bad }
+        if s.contains("✓") { return UI.ok }
+        if s.contains("⚠") { return UI.warn }
+        if s.contains("▶") || s.contains("◇") { return UI.accent }
+        return UI.text.opacity(0.82)
+    }
+
+    private var footerNote: some View {
+        Text("日记自动从运行日志整理，不额外耗电、不联网。每次操作车辆或修改设置后，这里会跟着出现新记录。")
+            .font(.system(size: 11))
+            .foregroundColor(UI.dim)
+            .lineSpacing(2)
+            .padding(.top, 14)
+            .padding(.horizontal, 2)
+    }
+}
+
+/// 分享面板的文件载体（保证每次生成新 URL 时 sheet 能重新弹出）
+struct DiaryShareFile: Identifiable {
+    let url: URL
+    var id: String { return url.absoluteString }
+}
+
+/// 系统分享面板：存到「文件」、发微信、发邮件都走它。
+struct DiaryShareSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        return UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }
 
 
