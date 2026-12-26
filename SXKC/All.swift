@@ -5004,7 +5004,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1142a"
+    static let buildTag = "b1146a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -5130,6 +5130,25 @@ final class AutoEngine: NSObject, ObservableObject {
     var driveLocked: Bool {
         return driveRunning && !driveUnlocked
     }
+
+    /// 1.81：车辆确实在行驶（已启动 / READY 且车速 > 0）。
+    /// 原地通电不动的 READY 不算 —— 那种情况下人拿东西走开仍然允许自动锁车。
+    /// 行驶中车机设防位恒 0（armed=false），自动「离开判定」不能套在正在开的车上。
+    var drivingNow: Bool {
+        guard driveRunning else { return false }
+        return liveSpeedKph > 0 || (car?.moving ?? false)
+    }
+
+    /// 1.78：**发起**这一笔指令时，车辆是否已处于「已启动 / 行驶中」。
+    ///
+    /// `driveUnlocked` 必须按发起时刻记，不能按完成时刻 —— 停车时「连上即开」
+    /// 刚发出去、人同时点火，完成回执时 `driveRunning` 已经变成 true，
+    /// 就被误记成「行驶中手动解锁」，接下来整趟行驶一直显示未锁车
+    /// （界面还挂着「开锁成功（蓝牙）」）。反过来说，只有真的在启动/行驶
+    /// 阶段里发起的开锁才该算「行驶中未锁」。
+    private var actionDriveAtStart = false
+    /// 1.81：行驶中跳过自动锁车的日志节流（60 秒一条，别每帧刷）
+    private var driveLockSkipAt: Int64 = 0
     /// 自动刷新状态开关（1.30，界面绑定）。只在前台跑，进后台自动停。
     @Published var autoRefreshEnabled = true
     /// 1.46：状态长连接开关（持久化到 Store，默认开）
@@ -5685,11 +5704,29 @@ final class AutoEngine: NSObject, ObservableObject {
                         && (!st.unlockedThisVisit || observingFlip))
 
         // 判定全在 decideAction 里（1.25）：蓝牙优先，接不上才转定位。
-        let act = wash ? Logic.NONE : decideAction(now: now, cfg: cfg)
+        let rawAct = wash ? Logic.NONE : decideAction(now: now, cfg: cfg)
+        // 1.81：行驶中不自动锁车 —— 启动后车机设防位恒 0（armed=false），
+        // 手机信号一弱 / 蓝牙一断，awayMs 一到就满足「离开 + 未锁」，
+        // 会往正在开的车连续下发锁车，还会把行驶中手动开的锁覆盖回「已锁车」。
+        let act: Int
+        if rawAct == Logic.LOCK && drivingNow {
+            if now - driveLockSkipAt > 60_000 {
+                driveLockSkipAt = now
+                log("· 车辆行驶中 → 跳过自动锁车（行车自动落锁，不重复下发）")
+            }
+            act = Logic.NONE
+        } else {
+            act = rawAct
+        }
         let src = geoActive ? "定位" : "蓝牙"
         if act == Logic.UNLOCK {
-            log("◇ 判定（\(reason) · \(src)）：靠近且已锁 → 开锁")
-            requestAction(unlock: true, auto: true)
+            if driveRunning {
+                // 1.78：行驶中设防位是 0，判定不该走到这；万一是定位/状态抖动，也不发
+                log("◇ 判定（\(reason) · \(src)）：车辆已启动 / 行驶中 → 不自动开锁")
+            } else {
+                log("◇ 判定（\(reason) · \(src)）：靠近且已锁 → 开锁")
+                requestAction(unlock: true, auto: true)
+            }
         } else if act == Logic.LOCK {
             // 门没关严就落锁 == 没锁。
             // 门位超期（断连 / 省电熄屏 / 刚启动还没收到状态帧）一律当"未知"，
@@ -5741,7 +5778,7 @@ final class AutoEngine: NSObject, ObservableObject {
         // 所以重试失败不影响「断开后由定位判距离」那条主路。
         if running, autoLockRetryAt > 0, now >= autoLockRetryAt, !acting, !wash {
             autoLockRetryAt = 0
-            if !armed && st.visited {
+            if !armed && st.visited && !drivingNow {
                 log("↻ 到点重试自动锁车（第 \(autoLockFails)/3 次）")
                 requestAction(unlock: false, auto: true)
             } else {
@@ -5761,6 +5798,7 @@ final class AutoEngine: NSObject, ObservableObject {
     private func refreshWhy(_ now: Int64) {
         if !running { whyText = "自动模式已关闭"; return }
         if store.washUntil > now { whyText = "洗车 / 代客模式：自动判定已暂停（手动照常）"; return }
+        if drivingNow { whyText = "车辆行驶中 · 自动开锁 / 锁车已暂停（手动照常）"; return }
         if netPendAt > 0 { whyText = "指令已发出，等车机确认…"; return }
         if doorWaitUntil > 0 { whyText = "正在确认车门状态，最多等 8 秒…"; return }
         if store.chMode == Logic.MODE_BLE && !ble.isConnected {
@@ -6057,8 +6095,12 @@ final class AutoEngine: NSObject, ObservableObject {
         if !force, now - lastPushAt < 20, abs(lastDistM - lastPushDist) < 5 { return }
         lastPushAt = now
         lastPushDist = lastDistM
-        let s = SharedKit.Snapshot(armed: armed,
-                                   armedKnown: armedKnown,
+        // 1.81：小组件与主页大字同口径 —— 行驶中设防位恒 0，
+        // 直接写 raw armed 会让主界面「已锁车」、桌面小组件「未锁车」。
+        let effArmed = driveRunning ? !driveUnlocked : armed
+        let effKnown = armedKnown || driveRunning
+        let s = SharedKit.Snapshot(armed: effArmed,
+                                   armedKnown: effKnown,
                                    connected: connected,
                                    distance: lastDistM,
                                    updatedAt: now,
@@ -6272,6 +6314,11 @@ final class AutoEngine: NSObject, ObservableObject {
             guard let self = self, self.connectUnlockToken == tk, self.ble.isConnected else { return }
             guard self.running, self.store.autoUnlock, self.store.connectUnlock else { return }
             guard !self.acting, !self.st.unlockedThisVisit else { return }
+            // 1.78：这 0.8 秒里人可能已经点火启动 —— 重新确认，绝不往行驶中的车发开锁
+            guard !self.driveRunning, !self.st.moving, !(self.car?.moving ?? false) else {
+                self.log("· 连上即开：车辆已启动 / 行驶中 → 取消这次自动开锁")
+                return
+            }
             let gotReading = self.lastRssiAt >= t0
             if gotReading, self.lastRssiValue < Logic.CONNECT_MIN_RSSI {
                 self.log("· 连上即开：首个读数 \(self.lastRssiValue)dBm 弱于 \(Logic.CONNECT_MIN_RSSI) → 这次不开")
@@ -6558,6 +6605,12 @@ final class AutoEngine: NSObject, ObservableObject {
         acting = true
         actingDir = unlock ? 1 : 2
         actionT0 = CarAPI.nowMs()
+        // 1.81：和 requestAction 一样记住「发起那一刻是不是在行驶中」。
+        // 以前这里不写，markDone 会沿用上一笔的旧值：行驶中点「网络开锁」成功
+        // 仍显示已锁车；停车时点也可能被旧 true 误记成行驶中未锁。
+        actionDriveAtStart = driveRunning
+        fallbackRound = 0
+        busy38Seq += 1
         netPendAt = 0
         netPendRounds = 0
         netPerform(unlock: unlock)
@@ -6567,6 +6620,22 @@ final class AutoEngine: NSObject, ObservableObject {
     ///   - auto: 系统自动触发（可重试、成功要通知）
     ///   - manual: 用户手动点的（失败不重试）
     private func requestAction(unlock: Bool, auto: Bool = false, manual: Bool = false) {
+        // 1.78：自动开锁（连上即开 / 自锁后再开 / 靠近判定）在启动、行驶中一律不发。
+        // 以前只挡了入口那一刻的 driveRunning，冷启动状态还没到时仍会发出，
+        // 车在行驶中被自动解开，还显示「开锁成功（蓝牙）· 未锁车」。
+        if auto, unlock, driveRunning {
+            log("· 车辆已启动 / 行驶中 → 跳过自动开锁")
+            return
+        }
+        // 1.81：兜底 —— 离开判定 / 断连查询 / 到点重试这些自动锁车，行驶中一律不发
+        if auto, !unlock, drivingNow {
+            let t = CarAPI.nowMs()
+            if t - driveLockSkipAt > 60_000 {
+                driveLockSkipAt = t
+                log("· 车辆行驶中 → 跳过自动锁车")
+            }
+            return
+        }
         busy38Seq += 1
         guard !acting else {
             log("⚠︎ 上一条指令还在执行")
@@ -6575,6 +6644,8 @@ final class AutoEngine: NSObject, ObservableObject {
         pendingManual = manual
         fallbackRound = 0
         actionT0 = CarAPI.nowMs()
+        // 1.78：按发起时刻记，完成回执再变状态也不影响归属
+        actionDriveAtStart = driveRunning
         // 新的一条指令 = 新的确认周期：把上一笔的待确认和轮次一起清掉。
         // 不清的话，上一笔用剩的重发配额会被这一笔继承（甚至直接为负），
         // 结果就是「第一笔用完 4 轮之后，后面每一笔都不重发了」。
@@ -6864,8 +6935,8 @@ final class AutoEngine: NSObject, ObservableObject {
         let now = CarAPI.nowMs()
         armed = !unlock
         armedKnown = true
-        // 1.74：同 markDone —— 停车阶段自动开的锁不带进行驶态
-        driveUnlocked = unlock ? driveRunning : false
+        // 1.74/1.78：同 markDone —— 按发起时刻归属，停车阶段自动开的锁不带进行驶态
+        driveUnlocked = unlock ? actionDriveAtStart : false
         if unlock {
             lastUnlockAt = now
             busy38Retries = 0
@@ -7194,10 +7265,10 @@ final class AutoEngine: NSObject, ObservableObject {
 
     private func markDone(unlock: Bool, channel: Int) {
         let now = CarAPI.nowMs()
-        // 1.74：只有「启动 / 行驶阶段里」成功的开锁才记成行驶中未锁。
-        // 以前熄火停车时「连上即开」自动开锁也会写 true，接着启动行驶就一直是
-        // 未锁车（车其实已行车自动落锁）—— 用户反馈的根源。锁车成功一律清掉。
-        driveUnlocked = unlock ? driveRunning : false
+        // 1.74/1.78：只有「启动 / 行驶阶段里发起并成功」的开锁才记成行驶中未锁。
+        // 用发起时刻 actionDriveAtStart 而不是完成时刻 driveRunning：
+        // 停车时「连上即开」刚发出、人同时点火，回执回来时车已启动，以前会被误记。
+        driveUnlocked = unlock ? actionDriveAtStart : false
         let wasAutoLock = !pendingManual && !unlock
         let elapsed = actionT0 > 0 ? now - actionT0 : 0
         lastActionUnlock = unlock
@@ -7509,8 +7580,9 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 低于 10.8V 推一条。只采信真实读数：空串 / 0 一律当没数据，不误报。
     private func checkBatteryLow(_ voltText: String) {
         guard store.notifyEnabled else { return }
-        let v = Double(voltText.trimmingCharacters(in: .whitespaces)) ?? 0
-        guard v > 1, v < 10.8 else { return }
+        // 1.81：与界面 / 启动兜底同一口径（平台给「125」= 12.5V，给小数就原样）。
+        // 以前直接拿原始串和 10.8 比：125 永远过不去 → 低电压提醒从来没触发过。
+        guard let v = voltValue(voltText), v > 1, v < 10.8 else { return }
         let now = CarAPI.nowMs()
         // 6 小时一条就够：停车时电压本来就低，反复弹只会让人关掉通知
         guard lastBatteryNotifyAt == 0 || now - lastBatteryNotifyAt > 6 * 3_600_000 else { return }
@@ -8340,6 +8412,7 @@ final class AutoEngine: NSObject, ObservableObject {
     ///
     /// 蓝牙帧只带 ACC / 启动位，车速只有网络才有，所以两边各贡献一半。
     private func updateVehState(acc: Bool, eng: Bool, speedKph: Int) {
+        let wasDrive = driveRunning
         let voltStarted = voltStartFallback()
         let powered = eng || voltStarted
         // 1.75/1.76/1.77：车辆没启动时车速一律按 0 —— 云端缓存车速和
@@ -8349,6 +8422,12 @@ final class AutoEngine: NSObject, ObservableObject {
         let txt = Logic.vehicleStateText(speedKph: sp, acc: acc || voltStarted, eng: powered)
         if txt != vehStateText { vehStateText = txt }
         if !vehStateShown { vehStateShown = true }
+        if !wasDrive, driveRunning {
+            // 1.78：刚进入「已启动 / 行驶中」→ 作废还挂着的「连上即开」与「自锁后再开」，
+            // 免得延迟回调（0.8 秒 / 自锁等待秒数）把正在开动的车解开。
+            connectUnlockToken += 1
+            st.flipAt = 0
+        }
         // 1.72：熄火 / 非启动状态 → 行驶中手动解锁的记录作废，回到车机设防位口径
         if !driveRunning && driveUnlocked { driveUnlocked = false }
     }
@@ -8755,9 +8834,11 @@ extension AutoEngine: BleCentralDelegate {
         if body.count > 5 && (body[5] & 0x18) != 0 {
             bleAcc = (body[5] & 0x08) != 0
             bleEng = (body[5] & 0x10) != 0
-            // 1.75：车速借用必须过新鲜度；车辆没启动（READY 位 0）时直接 0，不沿用上次行驶的速度
+            // 1.75/1.81：车速借用必须过新鲜度；取不取由 updateVehState 按「是否真的上电」决定。
+            // 以前这里写成 `bleEng ? freshCloudSpeedKph() : 0`：READY 位没置 1、靠电压兜底
+            // 判成已启动时，每帧都把车速清 0 → 车速大字 / 行驶中永远出不来。
             updateVehState(acc: bleAcc, eng: bleEng,
-                           speedKph: bleEng ? freshCloudSpeedKph() : 0)
+                           speedKph: freshCloudSpeedKph())
         }
 
         // 1.64：每帧都过一次变化检测（3 秒一帧，比云端快）；电源位全 0 时不当「熄火」用
@@ -8832,6 +8913,10 @@ extension AutoEngine: BleCentralDelegate {
         if Logic.suppressUnlockOnFlip(wasArmed: prev, nowArmed: a) {
             if echo {
                 log("锁态回到已锁（指令回声 \(nowMs - lastCmdAt)ms 内）→ 不算车辆自锁，不自动放行")
+            } else if driveRunning {
+                // 1.78：启动 / 行驶中状态位翻成「已锁」= 车机自己的行车锁（或状态位抖动），
+                // 绝不能排「自锁后再开」—— 否则行驶中会被自动解开，还一直显示未锁车。
+                log("车辆已启动 / 行驶中上报「已锁」→ 不排自锁后自动开")
             } else {
                 // 熄火下车关门，车辆自己上锁 → 绝不能下一拍又把它解开。
                 // 1.22 起不再要求「此刻判近」：手机落在车里、蓝牙刚断过，都会让判近失败，
@@ -10264,9 +10349,8 @@ struct MainView: View {
                 showEngine = true
             }
             miniButton(title: e.engineBusy == "stop" ? "熄火中…" : "熄火",
-                       icon: "stop.fill",
-                       enabled: canNet && e.engineBusy.isEmpty,
-                       iconSize: 13) {
+                       icon: "power.circle",
+                       enabled: canNet && e.engineBusy.isEmpty) {
                 engineStart = false
                 showEngine = true
             }
