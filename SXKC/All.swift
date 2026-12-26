@@ -4685,7 +4685,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1129a"
+    static let buildTag = "b1130a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -8956,6 +8956,13 @@ struct MainView: View {
     @State private var engineStart = true
     /// 1.35：全屏地图页
     @State private var showMapPage = false
+    /// 1.65：主界面下拉刷新
+    @State private var pullBase: CGFloat? = nil
+    @State private var pullY: CGFloat = 0
+    @State private var pullArmed = false
+    @State private var pullFired = false
+    @State private var pullDone = false
+    @State private var pullDoneSeq = 0
 
     /// 版本号从 Bundle 读，装完一眼能确认是哪一版。
     static var versionText: String {
@@ -9079,6 +9086,124 @@ struct MainView: View {
         .accessibilityLabel("车机信号 \(level) 格")
     }
 
+    // MARK: 1.65 主界面下拉刷新（iOS 14 没有原生 .refreshable，自绘）
+
+    /// 下拉进度：探针在内容最顶部，下拉时 minY 变大；首次静止位置作为基准。
+    private func handlePull(_ y: CGFloat) {
+        if pullBase == nil {
+            pullBase = y
+            return
+        }
+        let d = y - (pullBase ?? 0)
+        if pullFired && e.refreshing {
+            if pullY != 0 { pullY = 0 }
+            pullArmed = false
+            return
+        }
+        if d > 6 {
+            let v = min(d, 88)
+            if abs(v - pullY) > 0.5 { pullY = v }
+            if d >= 64 {
+                if !pullArmed {
+                    pullArmed = true
+                    Haptic.tap()
+                }
+            } else if d < 56 {
+                pullArmed = false
+            }
+        } else {
+            let fire = pullArmed && !e.refreshing
+            pullY = 0
+            pullArmed = false
+            if fire { startPullRefresh() }
+        }
+    }
+
+    /// 松手后真正去读车辆数据：与底部「刷新车辆状态」按钮走同一条 manualRefresh。
+    private func startPullRefresh() {
+        guard !e.refreshing else { return }
+        pullDone = false
+        pullDoneSeq += 1
+        pullFired = true
+        e.log("▶ 下拉刷新")
+        e.manualRefresh()
+    }
+
+    private var pullProbe: some View {
+        GeometryReader { geo in
+            Color.clear.preference(key: PullOffsetKey.self,
+                                   value: geo.frame(in: .named("mainScroll")).minY)
+        }
+        .frame(height: 0)
+    }
+
+    private var pullIndicatorHeight: CGFloat {
+        if pullFired && e.refreshing { return 40 }
+        if pullDone { return 40 }
+        return min(max(pullY, 0), 56)
+    }
+
+    /// 顶部已经有图标了，把结论里的「✓ / ✗」前缀去掉，避免重复。
+    private func stripPullNote(_ s: String) -> String {
+        var t = s
+        for p in ["✓ ", "✗ ", "✓", "✗"] {
+            if t.hasPrefix(p) { t = String(t.dropFirst(p.count)); break }
+        }
+        return t.trimmingCharacters(in: .whitespaces)
+    }
+
+    private var pullMessage: String {
+        if pullFired && e.refreshing {
+            let t = stripPullNote(e.refreshNote)
+            return t.isEmpty ? "正在刷新车辆数据…" : t
+        }
+        if pullDone {
+            let t = stripPullNote(e.refreshNote)
+            return t.isEmpty ? "刷新完成" : t
+        }
+        return pullArmed ? "松开刷新车辆数据" : "下拉刷新车辆数据"
+    }
+
+    private var pullMessageColor: Color {
+        if pullDone {
+            if e.refreshNote.hasPrefix("✓") { return UI.ok }
+            if e.refreshNote.hasPrefix("✗") { return UI.warn }
+        }
+        return pullArmed ? UI.accent : UI.dim
+    }
+
+    @ViewBuilder
+    private var pullIndicator: some View {
+        if (pullFired && e.refreshing) || pullDone || pullY > 2 {
+            HStack(spacing: 6) {
+                if pullFired && e.refreshing {
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle(tint: UI.dim))
+                } else if pullDone {
+                    Image(systemName: e.refreshNote.hasPrefix("✗")
+                          ? "xmark.circle.fill" : "checkmark.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(pullMessageColor)
+                } else {
+                    Image(systemName: "arrow.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .rotationEffect(.degrees(pullArmed ? 180 : 0))
+                        .animation(.easeInOut(duration: 0.16))
+                }
+                Text(pullMessage)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundColor(pullMessageColor)
+            .frame(maxWidth: .infinity)
+            .frame(height: pullIndicatorHeight)
+            .opacity(((pullFired && e.refreshing) || pullDone)
+                     ? 1 : Double(min(1, max(0, pullY / 34))))
+            .padding(.horizontal, 20)
+        }
+    }
+
     /// 状态大字下面的一行：车名 · 车况 · 门位
     private var subLine: String {        let name = e.devName.isEmpty ? "未绑定车辆" : e.devName
         let veh = e.vehStateShown ? e.vehStateText : "车况未知"
@@ -9090,6 +9215,8 @@ struct MainView: View {
         NavigationView {
             ScrollView {
                 VStack(alignment: .leading, spacing: 0) {
+                    pullProbe
+                    pullIndicator
                     heroBlock
                     metricsBlock
                     actionBlock
@@ -9099,6 +9226,24 @@ struct MainView: View {
                     footer
                 }
                 .padding(.bottom, 26)
+            }
+            .coordinateSpace(name: "mainScroll")
+            .onPreferenceChange(PullOffsetKey.self) { y in
+                handlePull(y)
+            }
+            .onChange(of: e.refreshing) { now in
+                if now {
+                    pullDone = false
+                    pullDoneSeq += 1
+                } else if pullFired {
+                    pullFired = false
+                    pullDone = true
+                    pullDoneSeq += 1
+                    let seq = pullDoneSeq
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.2) {
+                        if pullDoneSeq == seq && !e.refreshing { pullDone = false }
+                    }
+                }
             }
             .background(UI.bg.ignoresSafeArea())
             .navigationTitle("")
@@ -9649,6 +9794,14 @@ struct MiniMapView: UIViewRepresentable {
             p.title = title
             (mv.view(for: p) as? CarPinView)?.setName(title)
         }
+    }
+}
+
+/// 1.65：下拉刷新用的滚动偏移探针（内容顶部 minY）。只有一个探针，直接取最新值。
+private struct PullOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
     }
 }
 
