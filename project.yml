@@ -59,9 +59,9 @@ targets:
         CFBundleDevelopmentRegion: zh_CN
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
-        UIUserInterfaceStyle: Dark
-        UIStatusBarStyle: UIStatusBarStyleLightContent
-        UIViewControllerBasedStatusBarAppearance: false
+        # 1.66：这里以前写死了 UIUserInterfaceStyle: Dark + 白色状态栏（旧版纯深色界面），
+        # 结果「跟随系统」永远拿到暗色、切回日间后状态栏白字看不见。
+        # 现在交给 SwiftUI 的 preferredColorScheme（见 Theme.appTheme()），跟随系统 / 日间 / 夜间都能正确切换。
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:
@@ -85,8 +85,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: cn.sxkc.lite
         PRODUCT_NAME: SXKC
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "1.65"
-        CURRENT_PROJECT_VERSION: "65"
+        MARKETING_VERSION: "1.66"
+        CURRENT_PROJECT_VERSION: "66"
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_OPTIMIZATION_LEVEL: "-O"
         ASSETCATALOG_COMPILER_APPICON_NAME: "AppIcon"
