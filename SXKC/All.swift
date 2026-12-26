@@ -888,6 +888,12 @@ enum Logic {
         /// 用途只有一个：放行时比对，确认人**没有在走远**。
         /// 绕车拿东西掉 8~12dB，走向电梯掉 10dB 以上，站在门边基本不动。
         var flipRssi = -127
+        /// 本次到访是否已经用过「车自锁后自动放行一次」的额度（1.54）。
+        ///
+        /// 以前这条放行没有次数上限：车只要自己锁上一次，2 秒后就在车边打开，
+        /// 车机无操作再自锁，又打开 —— 站在车边就是无限的「锁—开—锁—开」。
+        /// 现在一次到访只放行一次，走开 30 秒（新到访）才重新给额度。
+        var flipUnlockUsed = false
         /// 连续多少拍判定为「已离开」，用于抗丢包
         var awayTicks = 0
     }
@@ -907,6 +913,12 @@ enum Logic {
         var unlockCooldownMs: Int64 = 0
         var lockCooldownMs: Int64 = 60000
         var awayConfirmTicks = 3
+
+        /// 车辆自己上锁后，是否允许自动再开一次（1.55，设置页可关）。
+        var selfUnlock = true
+        /// 自锁后等多久才判要不要开（毫秒）。默认 2 秒，设置页可调 1~10 秒。
+        var flipWaitMs: Int64 = 2000
+
         /// 蓝牙锁车的距离门限（dBm）。离开判定触发时，如果最近一次读到的信号还强于它，
         /// 说明人还没走远、蓝牙大概率连得上，就先走蓝牙；否则直接走网络，别白等连接超时。
         var bleThr = -90
@@ -957,6 +969,12 @@ enum Logic {
         // 离开得足够久 → 下一次靠近算「新的一次到访」，允许再开一次锁
         if awayLongNow {
             s.unlockedThisVisit = false
+            // 走开这么久 = 新的一次到访，自锁放行的额度也重新给
+            s.flipUnlockUsed = false
+            // 1.56：新到访连旧的「自锁时刻」一起丢掉，别让上一轮的 flipAt 继续
+            // 参与这一轮的方向门控（否则基准信号是旧位置的）。
+            s.flipAt = 0
+            s.flipRssi = -127
         }
 
         // 车刚自锁、人却一直待在车旁 → 解除「本次到访已开过」的抑制。
@@ -970,8 +988,16 @@ enum Logic {
         // 方向门控：自锁那一刻记下 `flipRssi`，放行时要求当前读数没有掉超过
         // `FLIP_RSSI_SLACK_DB`。走人 → 掉 8dB 以上 → 不解除，等 30 秒后正常锁车。
         // 没有新鲜读数时宁可不解（下一条：等下次靠近），也不要在你走的时候开。
-        if s.armed && s.unlockedThisVisit && near && s.flipAt > 0
-            && (s.now - s.flipAt) > UNLOCK_SUPPRESS_MS {
+        // 1.54：**一次到访只放行一次**（`flipUnlockUsed`）。
+        //
+        // 没有这个额度时，站在车边就是死循环：车自己锁上一次 → 2 秒后打开 →
+        // 用户没上车、车机无操作又自锁 → 又打开。竞速路径还会先乐观地把
+        // `armed` 改成 false，下一帧真实状态回来就又算一次「刚自锁」，
+        // 于是 5 秒一轮、无限重复 —— 现场看到的就是「一直锁车开锁反复」。
+        // 额度在走开 30 秒（`awayLongNow`）后重置，不影响「下车拿东西」那次。
+        if c.selfUnlock && s.armed && s.unlockedThisVisit && near && s.flipAt > 0
+            && !s.flipUnlockUsed
+            && (s.now - s.flipAt) > c.flipWaitMs {
             // 自锁时没读到信号 → 退化成「现在确实是贴着车」才放行
             let notWalkingAway: Bool
             if s.flipRssi > -120 {
@@ -981,6 +1007,7 @@ enum Logic {
             }
             if notWalkingAway {
                 s.unlockedThisVisit = false
+                s.flipUnlockUsed = true
             }
         }
 
@@ -1223,6 +1250,14 @@ enum Logic {
     /// 取 2 秒而不是 3 秒：判定只在状态帧到达时跑（3 秒一帧），阈值留一格容差，
     /// 保证自锁后的**下一帧**就能放行，实际生效仍在 3 秒上下。
     static let UNLOCK_SUPPRESS_MS: Int64 = 2000
+
+    /// 刚下发过开锁/锁车之后多久之内，状态帧回到「已锁」不算「车辆自锁」。
+    ///
+    /// 竞速路径在指令受理后会把 `armed` 先乐观地置成 false，真实状态帧一回来
+    /// 就构成一次 false→true 的假翻转。这种回声如果按「车辆自锁」处理，2 秒后
+    /// 又会自动开锁，形成 5 秒一轮的死循环（现场「一直锁车开锁反复」）。
+    /// 取 8 秒：状态帧 3 秒一帧，指令回声通常 2~4 秒就到齐了。
+    static let SELF_LOCK_ECHO_MS: Int64 = 8000
 
     /// 判定「没有走远」的信号容差（dB）。
     ///
@@ -1642,6 +1677,12 @@ enum Stats {
     private static let kLN = "st_l_n"
     private static let kLOK = "st_l_ok"
     private static let kLast = "st_last"
+    /// 最近几次失败的原因（1.53）。
+    ///
+    /// 只记成功率不够用：「失败 16 次」这个数字没法区分「蓝牙连不上」「网络限频」
+    /// 「车机没应答」—— 而这三者的修法完全不同。把最近 3 条原因留在卡片上，
+    /// 下次看一眼就知道该动哪一段，不用再靠猜。
+    private static let kFailWhy = "st_fail_why"
 
     /// 超过这个耗时就算「罚站」
     static let slowMs: Int64 = 3000
@@ -1688,6 +1729,16 @@ enum Stats {
         }
     }
 
+    /// 记一条失败原因。保留最近 3 条，新的在前。
+    static func noteFail(_ why: String) {
+        var list = (d.string(forKey: kFailWhy) ?? "")
+            .components(separatedBy: "｜")
+            .filter { !$0.isEmpty }
+        list.insert(why, at: 0)
+        while list.count > 3 { list.removeLast() }
+        d.set(list.joined(separator: "｜"), forKey: kFailWhy)
+    }
+
     /// 给人看的一段摘要
     static func summary() -> String {
         let n = d.integer(forKey: kUN)
@@ -1724,12 +1775,16 @@ enum Stats {
         if !last.isEmpty {
             s += "\n最近：\(last)"
         }
+        let fw = d.string(forKey: kFailWhy) ?? ""
+        if !fw.isEmpty {
+            s += "\n最近失败：\(fw)"
+        }
         return s
     }
 
     static func reset() {
         for k in [kUN, kUOK, kUSlow, kUBle, kUNet, kURace, kUMs, kUMsn, kULat,
-                  kLN, kLOK, kLast] {
+                  kLN, kLOK, kLast, kFailWhy] {
             d.removeObject(forKey: k)
         }
     }
@@ -1829,6 +1884,13 @@ enum StoreKey {
     /// 1.46：状态长连接。复用一条 TCP + 一次登录，每 15 秒读一次状态。
     /// 实测单次往返 0.03 秒（新建连接要 0.2~0.4 秒且每次都要重登），默认开。
     static let liveLink = "live_link"
+    /// 1.55：车辆自己上锁后，是否允许自动再开一次。
+    /// 关掉 = 车自锁后一律不开，必须拉门或点 App。这是「站车边反复开关」的物理保险。
+    static let selfUnlock = "self_unlock"
+    /// 1.55：自锁后等多久才判要不要开（秒，1~10）
+    static let selfUnlockSec = "self_unlock_sec"
+    /// 1.59：皮肤（system / light / dark），见 ThemeMode
+    static let theme = "theme_mode"
 }
 
 /// 1.33：内置的高德 Web 服务 key。用户不需要填，开箱就能显示地名。
@@ -1962,7 +2024,24 @@ final class Store {
         c.thr = thr
         c.awayMs = Int64(awaySeconds) * 1000
         c.bleThr = bleLockThr
+        c.selfUnlock = selfUnlockOn
+        c.flipWaitMs = Int64(max(1, min(10, selfUnlockSec))) * 1000
         return c
+    }
+
+    /// 1.55：车辆自己上锁后，是否允许自动再开一次。
+    ///
+    /// 默认开。关掉它就等于把「锁—开—锁—开」这条环从根上摘掉：
+    /// 车自己锁上之后，App 一律不再自动开，只能拉门或点按钮。
+    var selfUnlockOn: Bool {
+        get { return flag(StoreKey.selfUnlock, true) }
+        set { putFlag(StoreKey.selfUnlock, newValue) }
+    }
+
+    /// 1.55：自锁后等多久才判要不要开（秒）。默认 2，界面可调 1~10。
+    var selfUnlockSec: Int {
+        get { return num(StoreKey.selfUnlockSec, 2) }
+        set { putNum(StoreKey.selfUnlockSec, newValue) }
     }
 
     // MARK: - 定位
@@ -2406,34 +2485,19 @@ final class Notify: NSObject {
 
 /// 主界面卡片的身份。顺序与「显示 / 隐藏」存在本地，改完立刻生效。
 ///
-/// 为什么要有这一层：卡片原本是写死在 `VStack` 里的九块，谁想把自己不看的
-/// 「运行日志」挪到底下、把「手动控车」顶到最上面，只能等我改代码重新出包。
-/// 现在顺序是数据，不是代码。
-///
-/// `allCases` 的声明顺序就是**默认顺序**，也就是 1.16 之前的写死顺序 —— 老用户
-/// 升级上来看到的布局和以前一模一样，不会突然被重排。
+/// 1.59 重排后主页只留三张高频卡（状态 / 手动控车 / 自动模式）；
+/// 原先的定位、洗车、统计、距离与延时、运行日志、账号都移进了「设置」页，
+/// 不再属于主页卡片。
 enum CardID: String, CaseIterable {
     case status    // 车辆状态
     case actions   // 手动控车
-    case loc       // 定位判距
     case auto      // 自动模式
-    case wash      // 洗车 / 代客模式
-    case stats     // 开锁表现
-    case slider    // 距离与延时
-    case console   // 运行日志
-    case account   // 账号
 
     var title: String {
         switch self {
         case .status:  return "车辆状态"
         case .actions: return "手动控车"
-        case .loc:     return "定位判距"
         case .auto:    return "自动模式"
-        case .wash:    return "洗车 / 代客模式"
-        case .stats:   return "开锁表现"
-        case .slider:  return "距离与延时"
-        case .console: return "运行日志"
-        case .account: return "账号与版本"
         }
     }
 
@@ -2441,14 +2505,8 @@ enum CardID: String, CaseIterable {
     var hint: String {
         switch self {
         case .status:  return "锁车状态、蓝牙信号、与车的距离"
-        case .actions: return "开锁 / 锁车 / 启动 / 熄火"
-        case .loc:     return "定位判距开关、后台定位、当前距离"
-        case .auto:    return "自动模式总开关，竞速 / 围栏 / 通知"
-        case .wash:    return "洗车、代客泊车时暂停自动判定"
-        case .stats:   return "罚站率、P95 耗时、各通道次数"
-        case .slider:  return "靠近门限、信号门限、蓝牙锁车门限"
-        case .console: return "最近运行日志，出问题先看这里"
-        case .account: return "当前账号、退出登录、版本号"
+        case .actions: return "开锁 / 锁车 / 启动 / 熄火 / 网络备用"
+        case .auto:    return "自动模式总开关与状态（细项在设置页）"
         }
     }
 }
@@ -4579,7 +4637,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1117a"
+    static let buildTag = "b1125a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -4593,6 +4651,11 @@ final class AutoEngine: NSObject, ObservableObject {
     @Published var armedKnown = false
     @Published var running = false
     @Published var acting = false
+    /// 正在执行的是哪个方向：1 = 开锁，2 = 锁车，0 = 空闲。
+    ///
+    /// 1.53：界面靠它决定「哪个按钮转圈」。以前两个大按钮共用一个 `acting`，
+    /// 点开锁时「锁车」也跟着变灰变字，观感像整个界面被锁住了。
+    @Published var actingDir = 0
     @Published var powerText = ""
     @Published var car: CarAPI.Car?
     @Published var signedIn = false
@@ -4633,6 +4696,13 @@ final class AutoEngine: NSObject, ObservableObject {
     @Published var geoActive = false
     /// 后台定位开关，界面直接绑定
     @Published var locBackground = false
+
+    // MARK: 车辆自锁后的自动开（1.55）
+
+    /// 车辆自己上锁后是否允许自动再开一次（界面绑定）
+    @Published var selfUnlockOn = true
+    /// 自锁后等待秒数（界面绑定，1~10）
+    @Published var selfUnlockSec: Double = 2
 
     // 1.50：`geoEnabled`（走远锁车开关）已删除 —— 见 `Store.geoOn`。
 
@@ -4755,8 +4825,15 @@ final class AutoEngine: NSObject, ObservableObject {
     private var fallbackRound = 0
     /// 手动按钮上一次点击的时刻与方向（1.52）。
     /// 大按钮没有禁用态时，用户连点会真的发出多条；同方向 3 秒内只认第一条。
+    ///
+    /// 1.53：这个去重**只在上一次没失败时有效**。失败/超时立刻清零，
+    /// 否则「点了没开 → 再点 → 被挡 3 秒」叠加起来就是用户说的卡顿。
     private var manualSameAt: Int64 = 0
     private var manualSameUnlock = false
+    /// 1.53：上一条指令还在跑时点的手动操作，排在这里等它结束补发。
+    /// 以前这种点击被 `guard !acting` 直接吞掉，界面上什么都没发生。
+    private var manualQueued: Bool? = nil
+    private var manualQueuedAt: Int64 = 0
 
     private var pendingUnlock = false
     private var pendingChannel = 0
@@ -4857,6 +4934,8 @@ final class AutoEngine: NSObject, ObservableObject {
         }
         locBackground = store.locBg
         raceEnabled = store.raceOn
+        selfUnlockOn = store.selfUnlockOn
+        selfUnlockSec = Double(store.selfUnlockSec)
         connectUnlockEnabled = store.connectUnlock
         doorGuardEnabled = store.flag(StoreKey.doorGuard, true)
         fenceEnabled = store.fenceOn
@@ -5256,7 +5335,16 @@ final class AutoEngine: NSObject, ObservableObject {
             if st.unlockedThisVisit && armed {
                 // flipAt > 0 是「车辆自己锁上的」；否则是你在车边用手机锁的
                 if st.flipAt > 0 {
-                    whyText = "车辆刚自己上锁 · 站在车边约 3 秒后会自动开（走开就不动）"
+                    // 1.54：自锁放行每次到访只有一次额度，用完就直说，
+                    // 别让用户以为「再等两秒它就会开」而站在车边等成罚站。
+                    // 1.55：等待秒数与总开关都可以在设置里改，文案跟着走。
+                    if !selfUnlockOn {
+                        whyText = "车辆刚自己上锁 · 「自锁后自动开」已关闭，拉门或用 App 开锁"
+                    } else if st.flipUnlockUsed {
+                        whyText = "车辆刚自己上锁 · 本次到访已自动开过一次，拉门或用 App 开锁"
+                    } else {
+                        whyText = "车辆刚自己上锁 · 站在车边约 \(Int(selfUnlockSec)) 秒后会自动开一次（走开则不开）"
+                    }
                 } else {
                     whyText = "本次到访刚锁过车 · 走开再回来才会自动开"
                 }
@@ -5310,6 +5398,7 @@ final class AutoEngine: NSObject, ObservableObject {
         g.busy = ble.busy || acting
         g.visited = st.visited
         g.unlockedThisVisit = st.unlockedThisVisit
+        g.flipUnlockUsed = st.flipUnlockUsed
         g.lastUnlockAt = lastUnlockAt
         g.lastLockAt = lastLockAt
 
@@ -5584,6 +5673,27 @@ final class AutoEngine: NSObject, ObservableObject {
         if running { evaluate("定位模式切换") }
     }
 
+    /// 车辆自己上锁后，是否允许自动再开一次（1.55）。
+    ///
+    /// 关掉它 = 车自己锁上之后一律不自动开，只能拉门或点 App。
+    /// 这是「站车边一直锁车开锁反复」的物理保险：环上少一环，就环不起来。
+    func setSelfUnlock(_ on: Bool) {
+        store.selfUnlockOn = on
+        selfUnlockOn = on
+        log(on
+            ? "▶ 自锁后自动开：开（等 \(Int(selfUnlockSec)) 秒，每次到访一次）"
+            : "▶ 自锁后自动开：关（车自己锁上后不再自动开，需拉门或点按钮）")
+        if running { evaluate("自锁自动开开关") }
+    }
+
+    /// 自锁后等多久才判要不要开（1.55，1~10 秒）
+    func setSelfUnlockSec(_ v: Double) {
+        let s = max(1, min(10, Int(v.rounded())))
+        store.selfUnlockSec = s
+        selfUnlockSec = Double(s)
+        log("· 自锁后等待改为 \(s) 秒")
+    }
+
     // 1.50：`setGeoEnabled(_:)` 已删除。原来那个「走远锁车」开关唯一的作用
     // 就是允许定位参与锁车判定，现在这条路径整条拿掉了（见 Store.geoOn）。
 
@@ -5727,6 +5837,15 @@ final class AutoEngine: NSObject, ObservableObject {
                 self.log("· 连上即开：首个读数 \(self.lastRssiValue)dBm 弱于 \(Logic.CONNECT_MIN_RSSI) → 这次不开")
                 return
             }
+            // 1.56：自动锁车后 60 秒内又重连 —— 可能是刚走开几米、手机在远处
+            // 又扫到车机，不能凭「连上」就抢着开（人还在走）。要求读出真实读数
+            // 且已达到开锁门限，交给正常的信号判定；回到车门边信号达标后照常开。
+            let sinceLock = CarAPI.nowMs() - self.lastLockAt
+            if self.lastLockAt > 0, sinceLock < 60_000,
+               !gotReading || self.lastRssiValue < self.store.cfg.thr {
+                self.log("· 连上即开：刚锁车 \(sinceLock / 1000) 秒\(gotReading ? "、读数 \(self.lastRssiValue)dBm" : "")未达门限 → 等信号达标再判")
+                return
+            }
             // 先占住「本次到访已开过」，防止链路抖动时反复下发
             self.st.unlockedThisVisit = true
             self.geoSt.unlockedThisVisit = true
@@ -5743,6 +5862,8 @@ final class AutoEngine: NSObject, ObservableObject {
     private func clearVisitOnUnlockFail() {
         st.unlockedThisVisit = false
         geoSt.unlockedThisVisit = false
+        // 失败不是「用掉了额度」：还回去，下次自锁仍可自动放行一次
+        st.flipUnlockUsed = false
         log("· 开锁未成功 → 解除本次到访限制，下次靠近或重连会再试")
     }
 
@@ -5815,30 +5936,92 @@ final class AutoEngine: NSObject, ObservableObject {
 
     // MARK: 动作
 
-    /// 手动按钮：定位可用时网络为主，否则蓝牙优先；失败自动转另一条
+    /// 手动按钮：**点了就发** —— 不等待、不挡连点，智能模式下蓝牙 + 网络同时发。
     ///
-    /// 1.52：同方向 3 秒内只认第一条。手动下发本身没有业务冷却（自动判定那套
-    /// `unlockCooldownMs` / `lockCooldownMs` 只管自动），以前连点三下就会真发三条，
-    /// 最后一条可能落在你已经走开之后 —— 观感上就是「它怎么又发了一条」。
-    /// 反方向不拦：开→锁 本来就是常见操作序列。
+    /// 1.58 用户要求：「手动点击开锁就直接发送开锁指令，不需要等待，而且是双通道同时发」。
+    ///   - 去掉 1.52 的「3 秒内同向连点忽略」：开锁 / 锁车都是幂等指令，重复发无副作用，
+    ///     挡住第二次点击只会让人以为按钮没反应；
+    ///   - 上一条是自动指令（且没占着蓝牙）→ 直接放弃它，立刻发手动，不让用户等自动那一笔；
+    ///   - 上一条也是手动 / 蓝牙正忙 → 物理上蓝牙写帧是互斥的，只能排一笔，当前结束立刻补发。
     func manual(unlock: Bool) {
         let now = CarAPI.nowMs()
-        if manualSameAt > 0, manualSameUnlock == unlock, now - manualSameAt < 3000 {
-            let wait = (3000 - (now - manualSameAt) + 999) / 1000
-            lastResult = "刚发过\(unlock ? "开锁" : "锁车")，\(wait) 秒后可再点"
-            log("· 手动\(unlock ? "开锁" : "锁车")：3 秒内同向重复点击 → 忽略（还差 \(wait)s）")
-            return
+        let name = unlock ? "开锁" : "锁车"
+
+        if acting {
+            if !pendingManual && !ble.busy {
+                log("· 手动\(name)：放弃上一条自动指令，立刻发")
+                cancelAutoForManual()
+            } else {
+                if let q = manualQueued, now - manualQueuedAt < 8000 {
+                    log("· 手动\(name)：已经排着一笔\(q ? "开锁" : "锁车")，这次点击忽略")
+                    lastResult = "队列里已有一笔，马上发"
+                    return
+                }
+                manualQueued = unlock
+                manualQueuedAt = now
+                log("· 手动\(name)：上一条还在执行 → 排队，等它结束立刻发")
+                lastResult = "等上一条完成 · 已排队"
+                return
+            }
         }
+
         manualSameAt = now
         manualSameUnlock = unlock
-        log("▶ 手动\(unlock ? "开锁" : "锁车")")
+        log("▶ 手动\(name)")
         requestAction(unlock: unlock, manual: true)
     }
 
-    /// 通知栏「手动锁车」按下来的入口
+    /// 1.58：手动点击优先于自动指令。只在蓝牙没占着时调用（占着时蓝牙写帧无法打断）：
+    /// 竞速作废（raceId 自增让迟到回执全部失效）、网络请求结果丢弃、解除互斥。
+    private func cancelAutoForManual() {
+        if raceActive {
+            raceActive = false
+            raceId += 1
+            raceBlePending = false
+            raceArrived = 0
+        }
+        netReqLive = 0
+        manualQueued = nil
+        acting = false
+        actingDir = 0
+    }
+
+    /// 一笔指令真正结束（成功或失败）都从这里收尾：解除互斥、按需补发排队的那一下。
+    ///
+    /// 1.53 新增。原来 14 个地方各写一句 `acting = false`，排队的手动操作
+    /// 没有任何一处会被捡起来 —— 所以统一收口。
+    private func endAction() {
+        acting = false
+        actingDir = 0
+        guard let q = manualQueued else { return }
+        manualQueued = nil
+        // 给界面一拍把「开锁中…」收回去，再发下一条；否则同一个渲染周期里
+        // 刚变回「开锁」又立刻变「开锁中…」，看着像抖了一下。
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self = self, !self.acting else { return }
+            self.log("▶ 补发排队的手动\(q ? "开锁" : "锁车")")
+            self.manualSameAt = CarAPI.nowMs()
+            self.manualSameUnlock = q
+            self.pendingManual = true
+            self.requestAction(unlock: q, manual: true)
+        }
+    }
+
+    /// 这一笔没成功：立刻解禁同向去重，让用户能马上再点一次。
+    ///
+    /// 1.52 只在点击时记时刻、失败也不清，于是「点了没开 → 再点 → 提示还要等 2 秒」
+    /// 连成一片，体验上就是卡。成功时不调用，保留 3 秒防连点。
+    private func clearManualDedupe() {
+        manualSameAt = 0
+        manualSameUnlock = false
+    }
+
+    /// 通知栏「手动锁车」按下来的入口。
+    /// 1.53：改走 `manual`，这样也能享受「执行中排队 / 失败可立刻再点」，
+    /// 而不是像以前那样撞上 `guard !acting` 就被静默丢掉。
     func manualLockNow() {
         log("▶ 通知栏手动锁车")
-        requestAction(unlock: false, manual: true)
+        manual(unlock: false)
     }
 
     /// 纯网络按钮
@@ -5851,10 +6034,18 @@ final class AutoEngine: NSObject, ObservableObject {
             return
         }
         log("▶ 网络\(unlock ? "开锁" : "锁车")")
+        // 1.53：这两条以前完全没有互斥，`acting` 为真时点一下会把状态整个覆盖，
+        // 两条指令同时在飞，谁回来算谁的 —— 观感是「乱」。
+        guard !acting else {
+            lastResult = "正在执行，等这一条回来"
+            log("· 网络\(unlock ? "开锁" : "锁车")：上一条还在执行 → 忽略")
+            return
+        }
         pendingUnlock = unlock
         pendingChannel = Logic.CH_NET
         pendingManual = true
         acting = true
+        actingDir = unlock ? 1 : 2
         actionT0 = CarAPI.nowMs()
         netPendAt = 0
         netPendRounds = 0
@@ -5889,13 +6080,21 @@ final class AutoEngine: NSObject, ObservableObject {
         // 仅蓝牙 → 绝不偷偷走网络；仅网络 → 蓝牙只读状态，不下发。
         // 智能模式仍是老规矩：蓝牙够得着就走蓝牙，本地 0.2 秒完成。
         let mode = store.chMode
-        let ch: Int = Logic.pickCh(mode,
+        // 1.53：蓝牙正忙（上一条还在写、或正在握手）时不要再排给它 ——
+        // `BleCentral.perform` 撞上 busy 会立刻回「上一条指令还在执行」，
+        // 这一笔就白费了（手动点上就是这么出现「点了马上失败」的）。
+        // 智能模式下直接改走网络，1~3 秒也有结果；仅蓝牙模式仍然只能等。
+        var ch: Int = Logic.pickCh(mode,
                                    unlock: unlock,
                                    hasTarget: ble.hasSavedTarget,
                                    connected: ble.isConnected,
                                    rssiAgeMs: rssiAge,
                                    rssi: lastRssiValue,
                                    cfg)
+        if ch == Logic.CH_BLE, ble.busy, mode == Logic.MODE_SMART {
+            log("蓝牙正忙 → 这一笔改走网络")
+            ch = Logic.CH_NET
+        }
 
         // 信号值只在「还在有效期内」时才有意义：-127 是没读到的哨兵值，
         // 67 秒前的 -90dBm 也不代表现在离车多远，直接打出来只会误导。
@@ -5914,6 +6113,7 @@ final class AutoEngine: NSObject, ObservableObject {
         pendingUnlock = unlock
         pendingChannel = ch
         acting = true
+        actingDir = unlock ? 1 : 2
         lastActionUnlock = unlock
         // 方向变了，上一条待核实就作废（Logic.verify 里也有同样的意图判断，这里是双保险）
         if unlock {
@@ -5944,18 +6144,22 @@ final class AutoEngine: NSObject, ObservableObject {
         // 仅蓝牙 / 仅网络是明确的单通道选择，不参与竞速 —— 由 requestAction
         // 的单通道路径下发。否则「仅蓝牙」点一下，网络那条还是会偷偷发出去。
         guard Logic.modeAllowsRace(store.chMode) else { return false }
-        // 自动触发一律走双通道：用户明确要求「靠近就蓝牙和网络一起发，谁先回算谁」。
-        // 手动按钮仍尊重界面上的「双通道竞速」开关 —— 有人就是想省点流量。
-        guard auto || store.raceOn, !raceActive, !ble.busy else { return false }
-        let cfg = store.cfg
+        guard !raceActive, !ble.busy else { return false }
         let now = CarAPI.nowMs()
-        let rssiAge: Int64 = lastRssiAt > 0 ? now - lastRssiAt : -1
-        guard Logic.shouldRace(hasTarget: ble.hasSavedTarget,
-                               connected: ble.isConnected,
-                               rssiAgeMs: rssiAge,
-                               rssi: lastRssiValue,
-                               hasSession: signedIn,
-                               cfg) else { return false }
+        // 1.58：手动点击 = 双通道同时发。不再看「双通道竞速」开关，也不再要求
+        // 目标/连接/会话/RSSI 达标（那些是自动触发的防误发门控）。
+        // 自动触发仍按原来的门控走：开关 + shouldRace。
+        if !manual {
+            guard auto || store.raceOn else { return false }
+            let cfg = store.cfg
+            let rssiAge: Int64 = lastRssiAt > 0 ? now - lastRssiAt : -1
+            guard Logic.shouldRace(hasTarget: ble.hasSavedTarget,
+                                   connected: ble.isConnected,
+                                   rssiAgeMs: rssiAge,
+                                   rssi: lastRssiValue,
+                                   hasSession: signedIn,
+                                   cfg) else { return false }
+        }
 
         raceId += 1
         let id = raceId
@@ -5971,6 +6175,8 @@ final class AutoEngine: NSObject, ObservableObject {
         pendingManual = manual
         lastActionUnlock = unlock
         acting = true
+        // 1.57：竞速也要有方向，否则按钮不转圈（tryRace 以前只设了 acting）
+        actingDir = unlock ? 1 : 2
         if unlock {
             bleLockPending = false
         } else {
@@ -5980,26 +6186,70 @@ final class AutoEngine: NSObject, ObservableObject {
         log("双通道竞速：\(unlock ? "开锁" : "锁车")，蓝牙与网络同时下发（谁先回算谁）")
         ble.perform(unlock: unlock)
         netRaceSend(unlock: unlock, id: id)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in
+
+        // 1.53：蓝牙那一路单独设判负时限，不再陪着等满 13 秒连接超时。
+        //
+        // 现场：蓝牙没连上时点「开锁」，以前要等 13 秒才判负，这 13 秒里按钮
+        // 一直转圈 —— 这就是「手动开锁卡顿」最主要的一段。而网络那条通常
+        // 1~3 秒就回来了，蓝牙根本不需要这么长的宽限。
+        // 已连接 8 秒（握手 + 写帧够用），没连接 5 秒（连不上的，等 13 秒也连不上）。
+        let bleDeadline: Double = ble.isConnected ? 8 : 5
+        DispatchQueue.main.asyncAfter(deadline: .now() + bleDeadline) { [weak self] in
+            guard let self = self, self.raceActive, self.raceId == id, self.raceBlePending else { return }
+            self.raceBlePending = false
+            self.raceArrive(id: id, ch: Logic.CH_BLE, ok: false,
+                            msg: "\(Int(bleDeadline)) 秒内没有回执")
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Double(raceDeadlineS)) { [weak self] in
             self?.raceTimeout(id)
         }
         return true
     }
 
+    /// 竞速总时限（秒）。12 秒覆盖「蓝牙 8 秒 + 网络 3 秒」的最坏组合，
+    /// 1.53 从 15 秒收紧：15 秒的转圈对操作者来说太长了。
+    private let raceDeadlineS: Int64 = 12
+
     /// 竞速里的网络那一路：单独一条，不走 netPerform 的兜底逻辑
     private func netRaceSend(unlock: Bool, id: Int) {
         let now = CarAPI.nowMs()
         if lastNetAt > 0 && now - lastNetAt < netMinGapMs {
-            // 服务端限频：这一笔竞速只用蓝牙，网络那条直接判负，别白等
-            log("网络侧距上一条不足 \(netMinGapMs / 1000) 秒，本轮竞速只用蓝牙")
-            raceArrive(id: id, ch: Logic.CH_NET, ok: false, msg: "限频冷却")
+            // 1.53：以前这里**直接判负** —— 「4 秒内发过一次」就等于这一笔网络
+            // 彻底不参与。蓝牙再一失败，整整一笔白费；统计里「失败」有相当
+            // 一部分就是这么来的。
+            // 现在延后到冷却结束再发，而且**不计入胜负**：蓝牙先到就算蓝牙赢，
+            // 蓝牙没到就等这一条，总比两路都空着强。
+            let waitMs = netMinGapMs - (now - lastNetAt)
+            log("网络侧距上一条不足 \(netMinGapMs / 1000) 秒 → 延后 \(waitMs)ms 补发（不判负）")
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(Int(waitMs))) { [weak self] in
+                guard let self = self, self.raceActive, self.raceId == id else { return }
+                self.lastNetAt = CarAPI.nowMs()
+                self.netRaceFire(unlock: unlock, id: id)
+            }
             return
         }
         if !signedIn {
-            raceArrive(id: id, ch: Logic.CH_NET, ok: false, msg: "未登录")
+            // 会话过期：以前也是直接判负。现在先补一次登录（后台），登录回来再发，
+            // 蓝牙那一路完全不受影响。
+            log("网络侧会话已过期 → 自动重登后再发")
+            ensureSession { ok in
+                guard ok else {
+                    self.raceArrive(id: id, ch: Logic.CH_NET, ok: false, msg: "未登录")
+                    return
+                }
+                guard self.raceActive, self.raceId == id else { return }
+                self.lastNetAt = CarAPI.nowMs()
+                self.netRaceFire(unlock: unlock, id: id)
+            }
             return
         }
         lastNetAt = now
+        netRaceFire(unlock: unlock, id: id)
+    }
+
+    /// 竞速里真正发出那条网络指令。调用前调用方已确认这一轮还活着。
+    private func netRaceFire(unlock: Bool, id: Int) {
+        guard raceActive, raceId == id else { return }
         DispatchQueue.global(qos: .userInitiated).async {
             do {
                 let r = unlock ? (try self.api.unlock()) : (try self.api.lock())
@@ -6036,13 +6286,18 @@ final class AutoEngine: NSObject, ObservableObject {
         log("这一路没成功（\(Logic.channelName(ch))：\(msg)），等另一路")
         if raceArrived >= 2 {
             raceActive = false
-            acting = false
+            endAction()
+            // 1.53：失败立刻解禁同向去重，用户能马上再点一次
+            clearManualDedupe()
+            Haptic.fail()
             log("✗ 两条通道都没成功（竞速）")
             if raceUnlock {
                 Stats.unlockResult(ch: 0, ms: ms, ok: false, raced: true)
+                Stats.noteFail("两路都失败（\(msg)）")
                 lastResult = "开锁失败（两条通道都没通）"
             } else {
                 Stats.lockResult(ok: false)
+                Stats.noteFail("两路都失败（\(msg)）")
                 lastResult = "锁车失败（两条通道都没通）"
                 if raceAuto {
                     noteLockFailed("竞速两条通道都失败")
@@ -6057,9 +6312,12 @@ final class AutoEngine: NSObject, ObservableObject {
     private func raceTimeout(_ id: Int) {
         guard id == raceId, raceActive else { return }
         raceActive = false
-        acting = false
+        endAction()
+        clearManualDedupe()
+        Haptic.fail()
         let ms = CarAPI.nowMs() - raceT0
-        log("✗ 竞速 15 秒内两条通道都没回执，这一笔放弃")
+        log("✗ 竞速 \(raceDeadlineS) 秒内两条通道都没回执，这一笔放弃")
+        Stats.noteFail("竞速 \(raceDeadlineS) 秒无回执")
         if raceUnlock {
             Stats.unlockResult(ch: 0, ms: ms, ok: false, raced: true)
         } else {
@@ -6071,7 +6329,8 @@ final class AutoEngine: NSObject, ObservableObject {
 
     /// 竞速胜出后的状态落地。语义与 markDone 保持一致
     private func applyRaceSuccess(unlock: Bool, ch: Int, ms: Int64, auto: Bool) {
-        acting = false
+        endAction()
+        Haptic.ok()
         let now = CarAPI.nowMs()
         armed = !unlock
         armedKnown = true
@@ -6093,8 +6352,23 @@ final class AutoEngine: NSObject, ObservableObject {
         } else {
             lastLockAt = now
             st.visited = false
-            st.unlockedThisVisit = true
-            // 1.52：手动/主动锁车不是「车自己锁上」，清掉自锁时间戳。
+            // 1.56：自动锁车 = 这次到访结束（人已离开触发），把「本次已开过」清掉，
+            // 回来时跟第一次靠近一样能自动开（连上即开 / 信号达标即开）。
+            // 只有手动锁车才保留「本次到访已开过」的抑制 —— 那是站在车边按的锁，
+            // 不能转手又被自动打开。
+            //
+            // 1.54 之前两者都置 true，结果是：下车买点东西（离开不足 30 秒就回来），
+            // 车辆自动上锁后回来，`unlockedThisVisit` 还被 30 秒的 awayLong 卡着，
+            // 连上即开被挡、门限路径也被挡，站在车边永远不开 —— 罚站。
+            if isAutoLock {
+                st.unlockedThisVisit = false
+                st.flipUnlockUsed = false
+                geoSt.unlockedThisVisit = false
+                log("· 自动锁车完成 → 本次到访结束（回来重新靠近会自动开锁）")
+            } else {
+                st.unlockedThisVisit = true
+                geoSt.unlockedThisVisit = true
+            }
             // 不清的话，`Logic.decide` 的定时解除规则会把 flipAt 当成刚刚自锁，
             // 几秒后就把你刚锁上的车重新打开（1.51 之前是 20 秒后才犯）。
             st.flipAt = 0
@@ -6230,6 +6504,15 @@ final class AutoEngine: NSObject, ObservableObject {
     private var lastNetAt: Int64 = 0
     /// TE2026 只自动重试一次，避免撞上限频时死循环
     private var netRetried = false
+    /// 1.57：网络请求序号。超时收尾后把 `netReqLive` 清 0，之后迟到的
+    /// 同步 socket 返回（可能几十秒后才回来）一律按「这一笔已经收了」丢弃。
+    private var netReqSeq = 0
+    private var netReqLive = 0
+    /// 网络一笔最多等多久。单通道（非竞速）时按钮转圈完全跟着它走：
+    /// `api.unlock()/lock()` 是同步 socket，连接 12 秒 + 每段 recv 40 秒；
+    /// 服务端要把控制指令挂起等车机回执，车机休眠时一直不回 ——
+    /// 以前这里没有总时限，转圈能挂 40 秒甚至更久，这就是「一直转圈」的来源。
+    private let netWaitMaxS: Double = 12
 
     private func netPerform(unlock: Bool) {
         let now = CarAPI.nowMs()
@@ -6243,9 +6526,29 @@ final class AutoEngine: NSObject, ObservableObject {
             return
         }
         lastNetAt = now
+        netReqSeq += 1
+        let rid = netReqSeq
+        netReqLive = rid
+        // 1.57：总时限兜底。到点无论请求是否还挂着都先收尾转圈，让按钮能再点；
+        // 迟到结果不落状态（下面每个回调入口都先校验 netReqLive == rid）。
+        DispatchQueue.main.asyncAfter(deadline: .now() + netWaitMaxS) { [weak self] in
+            guard let self = self, self.netReqLive == rid else { return }
+            self.netReqLive = 0
+            self.endAction()
+            self.clearManualDedupe()
+            Haptic.fail()
+            self.log("✗ 网络\(unlock ? "开锁" : "锁车") \(Int(self.netWaitMaxS)) 秒仍无回执 → 这一笔先收尾（迟到结果不再采纳）")
+            Stats.noteFail("网络 \(Int(self.netWaitMaxS))s 无回执")
+            self.lastResult = "网络无回执"
+            self.afterNetFail(unlock: unlock, why: "网络超时")
+        }
         ensureSession { ok in
+            guard self.netReqLive == rid else { return }
             guard ok else {
-                self.acting = false
+                self.netReqLive = 0
+                self.endAction()
+                self.clearManualDedupe()
+                Haptic.fail()
                 self.log("✗ 无有效会话，网络通道不可用")
                 self.lastResult = "未登录"
                 self.afterNetFail(unlock: unlock, why: "无有效会话")
@@ -6255,8 +6558,14 @@ final class AutoEngine: NSObject, ObservableObject {
                 do {
                     let r = unlock ? (try self.api.unlock()) : (try self.api.lock())
                     DispatchQueue.main.async {
+                        guard self.netReqLive == rid else {
+                            self.log("（网络\(unlock ? "开锁" : "锁车")迟到回执：\(r.ok ? "成功" : "失败 \(r.code)")，这一笔已收尾，忽略）")
+                            return
+                        }
                         if r.ok {
-                            self.acting = false
+                            self.netReqLive = 0
+                            self.endAction()
+                            Haptic.ok()
                             self.netRetried = false
                             self.markDone(unlock: unlock, channel: Logic.CH_NET)
                             self.log("✓ 网络\(unlock ? "开锁" : "锁车")成功")
@@ -6264,23 +6573,37 @@ final class AutoEngine: NSObject, ObservableObject {
                         } else if (r.code == "TE2026" || r.msg.contains("过快")) && !self.netRetried {
                             self.netRetried = true
                             self.lastNetAt = 0     // 重试不再受本地冷却挡
+                            // 这一笔交棒给重试，先撤掉自己的超时器
+                            self.netReqLive = 0
                             self.log("✗ 网络失败 \(r.code) \(r.msg) → 3 秒后自动重试一次")
                             DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { [weak self] in
                                 self?.netPerform(unlock: unlock)
                             }
                         } else {
-                            self.acting = false
+                            self.netReqLive = 0
+                            self.endAction()
+                            self.clearManualDedupe()
+                            Haptic.fail()
                             self.netRetried = false
                             self.log("✗ 网络失败 \(r.code) \(r.msg)")
+                            Stats.noteFail("网络 \(r.code)")
                             self.lastResult = "网络失败 \(r.code)"
                             self.afterNetFail(unlock: unlock, why: "网络 \(r.code)")
                         }
                     }
                 } catch {
                     DispatchQueue.main.async {
-                        self.acting = false
+                        guard self.netReqLive == rid else {
+                            self.log("（网络\(unlock ? "开锁" : "锁车")迟到异常：\(error.localizedDescription)，这一笔已收尾，忽略）")
+                            return
+                        }
+                        self.netReqLive = 0
+                        self.endAction()
+                        self.clearManualDedupe()
+                        Haptic.fail()
                         self.netRetried = false
                         self.log("✗ 网络异常 \(error.localizedDescription)")
+                        Stats.noteFail("网络异常")
                         self.lastResult = "网络异常"
                         self.afterNetFail(unlock: unlock, why: "网络异常")
                     }
@@ -6297,10 +6620,13 @@ final class AutoEngine: NSObject, ObservableObject {
             log("网络没成功（\(why)），改用蓝牙再试")
             pendingChannel = Logic.CH_BLE
             acting = true
+            actingDir = unlock ? 1 : 2
             ble.perform(unlock: unlock)
             return
         }
-        acting = false
+        endAction()
+        clearManualDedupe()
+        Haptic.fail()
         if !unlock { noteLockFailed(why) }
     }
 
@@ -6348,10 +6674,20 @@ final class AutoEngine: NSObject, ObservableObject {
         } else {
             lastLockAt = now
             st.visited = false
-            // 站在车旁用手机锁了车，本次到访就不要再「靠近自动开锁」。
-            // 否则人只要在车边站够 60 秒冷却，车就会自己又解开一次。
-            // 真正走开（awayLong）之后 Logic 会把它重置，下次走近照常开锁。
-            st.unlockedThisVisit = true
+            // 1.56：自动锁车 = 这次到访结束（人已离开触发），把「本次已开过」清掉，
+            // 回来时和第一次靠近一样直接能自动开；只有手动锁车（站在车边按的锁）
+            // 才保留抑制，避免刚锁上的车又被自动打开。
+            // 1.54 之前两种都置 true，配上 30 秒才重置的 awayLong：下车买点东西
+            // 回来不足 30 秒时，连上即开和门限路径全被挡住，站车边一直不开。
+            if wasAutoLock {
+                st.unlockedThisVisit = false
+                st.flipUnlockUsed = false
+                geoSt.unlockedThisVisit = false
+                log("· 自动锁车完成 → 本次到访结束（回来重新靠近会自动开锁）")
+            } else {
+                st.unlockedThisVisit = true
+                geoSt.unlockedThisVisit = true
+            }
             // 1.52：同上，主动锁车要清掉「自锁时间戳」，否则定时解除规则
             // 会把这次锁车当成车自己刚锁的，下一帧就把车打开。
             st.flipAt = 0
@@ -6526,6 +6862,9 @@ final class AutoEngine: NSObject, ObservableObject {
                         // 车边、判定却认为「开过了」，只能走开 30 秒才解除。
                         // 这是罚站里最钝的一条：跟信号无关，纯粹是漏了归还。
                         clearVisitOnUnlockFail()
+                        // 1.53：这条以前只写界面，不进统计 —— 于是「网络受理就算成功」
+                        // 会把这个数字算高的。失败原因至少留一笔，方便下次定位。
+                        Stats.noteFail("开锁重发 \(maxRounds) 轮未确认")
                         whyText = "⚠ 开锁没能确认 · 车可能还锁着，已放开重试（拉门或再点一次）"
                     }
                 }
@@ -6561,6 +6900,7 @@ final class AutoEngine: NSObject, ObservableObject {
         pendingChannel = Logic.CH_NET
         lastActionUnlock = unlock
         acting = true
+        actingDir = unlock ? 1 : 2
         netPerform(unlock: unlock)
         return true
     }
@@ -7392,10 +7732,14 @@ final class AutoEngine: NSObject, ObservableObject {
     }
 
     /// 只进界面、不落盘。读回归档日志时用它，否则会把读出来的内容又写一遍，越滚越大。
+    ///
+    /// 1.53：上限 400 → 150。界面只渲染最后 60 行（见 `consoleCard`），
+    /// 150 行足够「翻一下刚才发生了什么」，而数组越长，每一次追加触发的
+    /// body 重算越贵。
     private func appendDisplay(_ line: String) {
         logs.append(line)
-        if logs.count > 400 {
-            logs.removeFirst(logs.count - 400)
+        if logs.count > 150 {
+            logs.removeFirst(logs.count - 150)
         }
     }
 
@@ -7411,8 +7755,8 @@ final class AutoEngine: NSObject, ObservableObject {
             log("· 还没有落盘日志")
             return
         }
-        logs = Array(lines.suffix(400))
-        log("· 已载入落盘日志 \(lines.count) 行（最多 512KB×2，只显示最后 400 行）")
+        logs = Array(lines.suffix(150))
+        log("· 已载入落盘日志 \(lines.count) 行（最多 512KB×2，只显示最后 150 行）")
     }
 
     /// 诊断页「删除落盘日志文件」
@@ -7579,11 +7923,18 @@ extension AutoEngine: BleCentralDelegate {
         if frameTimes.count > 40 { frameTimes.removeFirst(frameTimes.count - 40) }
         let wasFresh = doorKnown && (now - doorMs) < doorStaleMs
         let changed = !wasFresh || open != doorOpen || trunk != doorTrunk
+        let doorWasOpen = doorKnown && doorOpen
 
         doorKnown = true
         doorOpen = open
         doorTrunk = trunk
         doorMs = now
+        // 1.54：门真的被打开过 = 人上车了。自锁自动放行的额度还给他，
+        // 之后「上车 → 下车关门 → 车自锁 → 想再拿东西」仍会有一次自动开。
+        // 只是不能靠这个额度在车边无限「锁—开—锁—开」。
+        if open, !doorWasOpen {
+            st.flipUnlockUsed = false
+        }
         // 1.32：开过门就说明人上车了，开锁守夜可以收工
         noteDoorForUnlockWatch(open)
         // 拿到门位了，"锁车前等门位"这件事就不用再等
@@ -7651,24 +8002,37 @@ extension AutoEngine: BleCentralDelegate {
         armed = a
         armedKnown = true
         lastArmedFrameAt = CarAPI.nowMs()
+        let nowMs = CarAPI.nowMs()
+        // 1.54：刚下发过开锁/锁车时的「已锁」是回声，不是车自己锁的。
+        //
+        // 竞速路径（96% 的开锁都走它）在受理后会把 `armed` 乐观地置成 false，
+        // 真实状态帧一回来就构成一次 false→true 的假翻转。以前这里照单全收，
+        // 记成「车辆刚上锁」→ 2 秒后放行 → 又开锁 → 又回声 …… 5 秒一轮死循环。
+        // 这就是「站在车边一直锁车开锁反复」的直接成因。
+        let lastCmdAt = max(lastUnlockAt, lastLockAt)
+        let echo = lastCmdAt > 0 && (nowMs - lastCmdAt) < Logic.SELF_LOCK_ECHO_MS
         if Logic.suppressUnlockOnFlip(wasArmed: prev, nowArmed: a) {
-            // 熄火下车关门，车辆自己上锁 → 绝不能下一拍又把它解开。
-            // 1.22 起不再要求「此刻判近」：手机落在车里、蓝牙刚断过，都会让判近失败，
-            // 而「车从没锁变已锁」本身就说明刚才有人在车边动过它。
-            //
-            // 1.26：记下翻转时刻。若人持续在车旁若干毫秒（`Logic.decide` 里判），
-            // 就解除抑制 —— 否则下车拿个东西就再也拉不开门，这是最常见的罚站现场。
-            // 1.51：那段等待从 20 秒压到 3 秒（`Logic.UNLOCK_SUPPRESS_MS`）。
-            // 1.52：再记一份当时的信号强度，放行时比对方向 —— 正在走远的人
-            // 信号会掉，不能被当成「要上车」。没新鲜读数就记 -127（无效）。
-            let nowMs = CarAPI.nowMs()
-            let freshRssi = lastRssiAt > 0 && (nowMs - lastRssiAt) < Logic.RSSI_FRESH_MS
-            st.flipRssi = (freshRssi && lastRssiValue > -120) ? lastRssiValue : -127
-            st.unlockedThisVisit = true
-            st.flipAt = nowMs
-            geoSt.unlockedThisVisit = true
-            let base = st.flipRssi > -120 ? "\(st.flipRssi)dBm" : "无读数"
-            log("车辆刚上锁（人还在车旁或手机落在车里）→ \(Logic.UNLOCK_SUPPRESS_MS / 1000) 秒后开始判断，信号没走弱才开（基准 \(base)）")
+            if echo {
+                log("锁态回到已锁（指令回声 \(nowMs - lastCmdAt)ms 内）→ 不算车辆自锁，不自动放行")
+            } else {
+                // 熄火下车关门，车辆自己上锁 → 绝不能下一拍又把它解开。
+                // 1.22 起不再要求「此刻判近」：手机落在车里、蓝牙刚断过，都会让判近失败，
+                // 而「车从没锁变已锁」本身就说明刚才有人在车边动过它。
+                //
+                // 1.26：记下翻转时刻。若人持续在车旁若干毫秒（`Logic.decide` 里判），
+                // 就解除抑制 —— 否则下车拿个东西就再也拉不开门，这是最常见的罚站现场。
+                // 1.51：那段等待从 20 秒压到 2 秒（`Logic.UNLOCK_SUPPRESS_MS`）。
+                // 1.52：再记一份当时的信号强度，放行时比对方向 —— 正在走远的人
+                // 信号会掉，不能被当成「要上车」。没新鲜读数就记 -127（无效）。
+                // 1.54：这次放行每次到访只给一次额度（`St.flipUnlockUsed`）。
+                let freshRssi = lastRssiAt > 0 && (nowMs - lastRssiAt) < Logic.RSSI_FRESH_MS
+                st.flipRssi = (freshRssi && lastRssiValue > -120) ? lastRssiValue : -127
+                st.unlockedThisVisit = true
+                st.flipAt = nowMs
+                geoSt.unlockedThisVisit = true
+                let base = st.flipRssi > -120 ? "\(st.flipRssi)dBm" : "无读数"
+                log("车辆刚上锁（人还在车旁或手机落在车里）→ \(store.selfUnlockSec) 秒后判断，信号没走弱才开一次（基准 \(base)）")
+            }
         }
         // 锁车状态变了必须立刻让小组件知道；没变就走节流，别每 3 秒推一次
         pushWidget(force: !wasKnown || wasArmed != a)
@@ -7682,9 +8046,23 @@ extension AutoEngine: BleCentralDelegate {
             raceArrive(id: raceId, ch: Logic.CH_BLE, ok: ok, msg: msg)
             return
         }
+        // 1.53：蓝牙先被判了「超时没回执」，之后才回来的成功仍然算数。
+        // 这一步必须补 —— 否则车明明开了，12 秒后的 `raceTimeout` 还会
+        // 再记一笔失败，统计里的「失败 16 次」就有一部分是这么冤枉来的。
+        if raceActive, ok {
+            log("✓ 蓝牙迟到回执（已过判负时限）→ 按成功收下")
+            raceActive = false
+            raceWinner = Logic.CH_BLE
+            applyRaceSuccess(unlock: raceUnlock, ch: Logic.CH_BLE,
+                             ms: CarAPI.nowMs() - raceT0, auto: raceAuto)
+            return
+        }
         let wasActing = acting
-        acting = false
+        // 1.53：收尾统一走 endAction()，否则排队的手动点击在这一路上永远等不到补发。
+        // 「蓝牙失败 → 转网络」那一条要保持 acting = true，所以它不走 endAction。
         if ok {
+            endAction()
+            Haptic.ok()
             lastResult = msg
             if wasActing && pendingChannel == Logic.CH_BLE {
                 markDone(unlock: pendingUnlock, channel: Logic.CH_BLE)
@@ -7692,7 +8070,11 @@ extension AutoEngine: BleCentralDelegate {
         } else {
             if wasActing && pendingChannel == Logic.CH_BLE {
                 if store.chMode == Logic.MODE_BLE {
+                    endAction()
+                    clearManualDedupe()
+                    Haptic.fail()
                     log("✗ 蓝牙失败（\(msg)）· 仅蓝牙模式：不转网络，这一笔放弃")
+                    Stats.noteFail("蓝牙 \(msg)")
                     lastResult = msg
                     if pendingUnlock { clearVisitOnUnlockFail() } else { noteLockFailed(msg) }
                 } else if fallbackRound < 1 {
@@ -7702,11 +8084,16 @@ extension AutoEngine: BleCentralDelegate {
                     acting = true
                     netPerform(unlock: pendingUnlock)
                 } else {
+                    endAction()
+                    clearManualDedupe()
+                    Haptic.fail()
                     log("✗ 蓝牙失败（\(msg)），两条通道都试过了")
+                    Stats.noteFail("蓝牙 \(msg)")
                     lastResult = msg
                     if pendingUnlock { clearVisitOnUnlockFail() } else { noteLockFailed(msg) }
                 }
             } else {
+                acting = false
                 lastResult = msg
             }
         }
@@ -7736,28 +8123,87 @@ extension AutoEngine: BleCentralDelegate {
 //  SXKC/UI/Theme.swift  ——  配色与小组件
 // ==========================================================================
 
-/// 深色车载风格的基础配色与小组件
-enum UI {
-    static let bg = Color(red: 0.047, green: 0.059, blue: 0.078)
-    static let card = Color(red: 0.086, green: 0.106, blue: 0.137)
-    static let cardHi = Color(red: 0.114, green: 0.141, blue: 0.180)
-    static let line = Color.white.opacity(0.08)
-    static let text = Color(red: 0.925, green: 0.941, blue: 0.961)
-    static let dim = Color.white.opacity(0.45)
-    static let accent = Color(red: 0.231, green: 0.510, blue: 0.965)
-    static let warn = Color(red: 0.961, green: 0.620, blue: 0.043)
-    static let ok = Color(red: 0.133, green: 0.773, blue: 0.369)
-    static let bad = Color(red: 0.937, green: 0.267, blue: 0.267)
+/// 日夜皮肤：跟随系统 / 日间 / 夜间。
+///
+/// 主题值存在 UserDefaults（`StoreKey.theme`），App 根部用 `.preferredColorScheme` 切换；
+/// `UI.*` 里的颜色全部是动态色（UIColor 动态提供者），同一套语义名会自动跟随当前配色。
+///
+/// 1.60 极简重排：整套色板换成「中性灰 + 单一点缀蓝」。
+/// 日间不再用蓝灰底，而是更中性的 #F5F5F7；卡片不加投影、只用极细描边；
+/// 语义色（绿 / 橙 / 红）只用于状态圆点、文字与小图标，不再铺大色块。
+enum ThemeMode: String, CaseIterable, Identifiable {
+    case system, light, dark
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .system: return "跟随系统"
+        case .light:  return "日间"
+        case .dark:   return "夜间"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .system: return "circle.lefthalf.fill"
+        case .light:  return "sun.max.fill"
+        case .dark:   return "moon.fill"
+        }
+    }
+
+    var scheme: ColorScheme? {
+        switch self {
+        case .system: return nil
+        case .light:  return .light
+        case .dark:   return .dark
+        }
+    }
+
+    static var current: ThemeMode {
+        return ThemeMode(rawValue: Store.shared.str(StoreKey.theme)) ?? .system
+    }
 }
 
+/// 极简底色与墨色文字。夜间为近黑底，日间为中性浅灰底。
+enum UI {
+    private static func dyn(_ light: UIColor, _ dark: UIColor) -> Color {
+        return Color(UIColor { trait in
+            trait.userInterfaceStyle == .dark ? dark : light
+        })
+    }
+
+    private static func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> UIColor {
+        return UIColor(red: r / 255, green: g / 255, blue: b / 255, alpha: a)
+    }
+
+    // 1.60：中性灰底 + 白卡片 + 近黑墨字 + 单一蓝强调。
+    static let bg     = dyn(rgb(245, 245, 247), rgb(10, 11, 13))
+    static let card   = dyn(UIColor.white,      rgb(21, 23, 27))
+    static let cardHi = dyn(rgb(236, 236, 239), rgb(31, 34, 40))
+    static let line   = dyn(rgb(0, 0, 0, 0.075), UIColor(white: 1, alpha: 0.085))
+    static let text   = dyn(rgb(16, 17, 20),    rgb(242, 243, 245))
+    static let dim    = dyn(rgb(110, 110, 115), UIColor(white: 1, alpha: 0.52))
+    static let accent = dyn(rgb(10, 108, 255),  rgb(10, 132, 255))
+    static let warn   = dyn(rgb(180, 83, 9),    rgb(255, 159, 10))
+    static let ok     = dyn(rgb(30, 142, 78),   rgb(48, 209, 88))
+    static let bad    = dyn(rgb(215, 0, 21),    rgb(255, 69, 58))
+    /// 1.60 起卡片不再投影（保留常量以免旧页面引用报错）。
+    static let shadow = dyn(rgb(0, 0, 0, 0),    rgb(0, 0, 0, 0))
+}
+
+/// 卡片：细描边、无投影、16 圆角。
 struct Card<Content: View>: View {
+    var padding: CGFloat = 16
     let content: Content
-    init(@ViewBuilder content: () -> Content) {
+
+    init(padding: CGFloat = 16, @ViewBuilder content: () -> Content) {
+        self.padding = padding
         self.content = content()
     }
+
     var body: some View {
         content
-            .padding(16)
+            .padding(padding)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -7770,66 +8216,145 @@ struct Card<Content: View>: View {
     }
 }
 
+/// 分组小标题：放在卡片外，加宽字距。
 struct SectionTitle: View {
     let text: String
     var body: some View {
         Text(text)
-            .font(.system(size: 13, weight: .semibold))
+            .font(.system(size: 11, weight: .semibold))
             .foregroundColor(UI.dim)
-            .tracking(0.5)
+            .tracking(1.1)
     }
 }
 
-/// 大圆角主操作按钮
+/// 触感反馈。
+enum Haptic {
+    static func tap() {
+        let g = UIImpactFeedbackGenerator(style: .medium)
+        g.prepare()
+        g.impactOccurred()
+    }
+    static func ok() {
+        UINotificationFeedbackGenerator().notificationOccurred(.success)
+    }
+    static func fail() {
+        UINotificationFeedbackGenerator().notificationOccurred(.warning)
+    }
+}
+
+/// 按下就缩小一点。`animation(_:)` 单参数写法兼容 iOS 14。
+struct PressableStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .animation(.easeOut(duration: 0.12))
+    }
+}
+
+/// 主操作按钮（1.60）：去掉渐变和彩色投影。
+/// 开锁 = 唯一实心蓝；锁车 = 中性浅灰底 + 墨色字。
 struct BigButton: View {
+    enum Kind { case primary, neutral }
+
     let title: String
-    let subtitle: String
+    let icon: String
+    var kind: Kind = .primary
+    var enabled: Bool = true
+    /// 这一笔正在执行：只在文字旁转个小圈，不整块置灰。
+    var busy: Bool = false
+    let action: () -> Void
+
+    private var fg: Color { kind == .primary ? Color.white : UI.text }
+    private var bg: Color { kind == .primary ? UI.accent : UI.cardHi }
+
+    var body: some View {
+        Button(action: {
+            Haptic.tap()
+            action()
+        }) {
+            HStack(spacing: 8) {
+                if busy {
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle(tint: fg))
+                        .scaleEffect(0.68)
+                } else if !icon.isEmpty {
+                    Image(systemName: icon)
+                        .font(.system(size: 17, weight: .semibold))
+                }
+                Text(title)
+                    .font(.system(size: 17, weight: .semibold))
+            }
+            .foregroundColor(fg)
+            .frame(maxWidth: .infinity)
+            .frame(height: 54)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(bg)
+            )
+            .opacity(enabled ? 1 : 0.4)
+        }
+        .buttonStyle(PressableStyle())
+        .disabled(!enabled)
+    }
+}
+
+/// 次要操作：浅底圆角按钮（洗车页、设置子页用）。
+struct PillButton: View {
+    let title: String
+    let icon: String
     let color: Color
     var enabled: Bool = true
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            VStack(spacing: 6) {
+        Button(action: {
+            Haptic.tap()
+            action()
+        }) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 22, weight: .bold))
-                Text(subtitle)
-                    .font(.system(size: 12))
-                    .opacity(0.7)
+                    .font(.system(size: 14, weight: .semibold))
             }
-            .foregroundColor(.white)
+            .foregroundColor(enabled ? color : UI.dim.opacity(0.6))
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 22)
+            .frame(height: 44)
             .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(color.opacity(enabled ? 1 : 0.35))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(enabled ? color.opacity(0.10) : UI.cardHi)
             )
         }
+        .buttonStyle(PressableStyle())
         .disabled(!enabled)
     }
 }
 
-/// 描边的小按钮（网络备用通道）
+/// 描边的小按钮（诊断页用）：中性浅底 + 细描边，文字用语义色。
 struct GhostButton: View {
     let title: String
     let color: Color
-    /// false 时置灰不可点。1.27：仅蓝牙模式下必须把网络按钮一起关掉，
-    /// 否则「一条网络指令都不发」和底部这两个按钮自相矛盾。
     var enabled: Bool = true
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 14, weight: .medium))
                 .foregroundColor(enabled ? color : UI.dim.opacity(0.45))
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
+                .frame(height: 42)
                 .background(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .stroke(enabled ? color.opacity(0.55) : UI.line, lineWidth: 1.2)
+                        .fill(UI.cardHi)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .stroke(UI.line, lineWidth: 1)
                 )
         }
+        .buttonStyle(PressableStyle())
         .disabled(!enabled)
     }
 }
@@ -7849,15 +8374,76 @@ struct SliderRow: View {
                 Text(title).font(.system(size: 14, weight: .medium)).foregroundColor(UI.text)
                 Spacer()
                 Text("\(Int(value))\(unit)")
-                    .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 13, weight: .semibold, design: .monospaced))
                     .foregroundColor(UI.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(UI.cardHi))
             }
             Slider(value: $value, in: range, step: step)
                 .accentColor(UI.accent)
             Text(hint)
                 .font(.system(size: 11))
                 .foregroundColor(UI.dim)
+                .fixedSize(horizontal: false, vertical: true)
         }
+    }
+}
+
+/// 带说明的开关行（上下留白，配合分隔线放进卡片）
+struct ToggleRow: View {
+    let title: String
+    let hint: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(UI.text)
+                Text(hint)
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 4)
+            Toggle("", isOn: $isOn)
+                .labelsHidden()
+                .toggleStyle(SwitchToggleStyle(tint: UI.accent))
+        }
+        .padding(.vertical, 12)
+    }
+}
+
+/// 设置页入口行（1.60）：去掉彩色图标底块，只留一枚灰色线性图标。
+struct NavRow: View {
+    let icon: String
+    let title: String
+    var value: String = ""
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .regular))
+                .foregroundColor(UI.dim)
+                .frame(width: 20)
+            Text(title)
+                .font(.system(size: 15, weight: .regular))
+                .foregroundColor(UI.text)
+            Spacer(minLength: 8)
+            if !value.isEmpty {
+                Text(value)
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.dim)
+                    .lineLimit(1)
+            }
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(UI.dim.opacity(0.55))
+        }
+        .padding(.vertical, 13)
+        .contentShape(Rectangle())
     }
 }
 
@@ -8136,31 +8722,22 @@ enum AppLogo {
 //  SXKC/UI/MainView.swift  ——  主界面
 // ==========================================================================
 
+/// 主页（1.60 极简重排）。
+///
+/// 思路：不再用一张张卡片把内容框起来。状态直接写在底色上，靠字号与留白建立层级；
+/// 全页只有一个强调色（蓝），用来标记「开锁」和可点的文字入口；
+/// 次要操作（启动 / 熄火 / 网络开锁 / 网络锁车）压成一行灰色图标；
+/// 分隔只用 1px 细线，不加投影。
 struct MainView: View {
     @EnvironmentObject var e: AutoEngine
 
-    @State private var thr: Double = Double(Store.shared.thr)
-    @State private var bleThr: Double = Double(Store.shared.bleLockThr)
-    @State private var geoNear: Double = Store.shared.geoNearM
     @State private var showSettings = false
-    @State private var showLogout = false
     @State private var showEngine = false
     @State private var engineStart = true
-    /// 同一个视图上挂两个 .sheet，在 iOS 14 上只有第一个会生效。
-    /// 所以这里用一个可选的枚举统一驱动，而不是两个 isPresented。
-    @State private var sheet: SheetKind?
-    /// 1.33：高德 key 的隐藏入口。长按设置卡最底下的版本号才展开。
-    @State private var showAmapKey = false
-    /// 1.35：全屏地图页（照原版那个地图页做的，不再是卡片里的小图）
+    /// 1.35：全屏地图页
     @State private var showMapPage = false
 
-    private enum SheetKind: Int, Identifiable {
-        case diag, cards
-        var id: Int { return rawValue }
-    }
-
-    /// 版本号从 Bundle 读，装完一眼能确认是哪一版，不用去系统设置里翻。
-    /// 后面那个构建指纹见 `AutoEngine.buildTag` 的注释——版本号会骗人，它不会。
+    /// 版本号从 Bundle 读，装完一眼能确认是哪一版。
     static var versionText: String {
         let info = Bundle.main.infoDictionary
         let v = (info?["CFBundleShortVersionString"] as? String) ?? "?"
@@ -8178,117 +8755,17 @@ struct MainView: View {
         return e.armed ? UI.ok : UI.warn
     }
 
-    var body: some View {
-        NavigationView {
-            ScrollView {
-                VStack(spacing: 14) {
-                    // 顺序和显隐来自 Cards（本地存储），不再是写死的九块。
-                    // 关掉排序页回来时 showCards 变化会触发重算，这里就会重排。
-                    ForEach(Cards.visible, id: \.self) { id in
-                        cardView(id)
-                    }
-
-                    Button {
-                        sheet = .cards
-                    } label: {
-                        Text("卡片顺序 · 显示与隐藏")
-                            .font(.system(size: 12))
-                            .foregroundColor(UI.dim)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
-                    }
-
-                    // 作者信息放最底下：不挡操作，但一眼能找到。
-                    // 微信写成可点的，长按复制比手打十一位数字靠谱。
-                    VStack(spacing: 4) {
-                        HStack(spacing: 6) {
-                            AppLogo.view(14, radius: 4)
-                                .opacity(0.78)
-                            Text("作者：胖胖胖")
-                                .font(.system(size: 11))
-                                .foregroundColor(UI.dim)
-                        }
-                        Text("微信：zhengyongfu")
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(UI.dim.opacity(0.85))
-                    }
-                    .padding(.top, 2)
-                }
-                .padding(16)
-                .padding(.bottom, 24)
-            }
-            .background(UI.bg.ignoresSafeArea())
-            .navigationTitle("五菱控车")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                // 标题栏放 LOGO + 名称，和桌面图标对得上，用户不会怀疑装错 App
-                ToolbarItem(placement: .principal) {
-                    HStack(spacing: 7) {
-                        AppLogo.view(22, radius: 6)
-                        Text("五菱控车")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundColor(UI.text)
-                    }
-                }
-                ToolbarItem(placement: .navigationBarLeading) {
-                    Button("卡片") { sheet = .cards }
-                        .foregroundColor(UI.accent)
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("诊断") { sheet = .diag }
-                        .foregroundColor(UI.accent)
-                }
-            }
-            .sheet(item: $sheet) { kind in
-                if kind == .diag {
-                    DiagView().environmentObject(e)
-                } else {
-                    CardOrderView()
-                }
-            }
-        }
-        .navigationViewStyle(.stack)
-        // 1.35：全屏地图页。用 fullScreenCover 不用 push —— 原版那个地图页是盖满
-        // 整屏的，没有导航栏，上滑才是信息卡。
-        .fullScreenCover(isPresented: $showMapPage) {
-            MapPage(isPresented: $showMapPage)
-                .environmentObject(e)
-        }
-    }
-
-    /// 卡片 id → 视图。新增卡片只改这里和 Cards 的枚举，主界面不用动。
-    @ViewBuilder
-    private func cardView(_ id: CardID) -> some View {
-        switch id {
-        case .status:  statusCard
-        case .actions: actionCard
-        case .loc:     locCard
-        case .auto:    autoCard
-        case .wash:    washCard
-        case .stats:   statsCard
-        case .slider:  sliderCard
-        case .console: consoleCard
-        case .account: accountCard
-        }
-    }
-
-    // MARK: 状态
-
-    /// 1.33：手里有没有可用的车辆坐标。
+    /// 手里有没有可用的车辆坐标
     private var hasCoord: Bool {
         return carCoord != nil
     }
 
-    /// 1.34：把坐标解出来一次，供地图与跳转共用
     private var carCoord: (lat: Double, lng: Double)? {
         guard let c = e.car, let lat = Double(c.lat), let lng = Double(c.lng),
               lat != 0, lng != 0 else { return nil }
         return (lat, lng)
     }
 
-    /// 1.34：点地名展开内置地图。
-    /// 1.35：改成打开**全屏地图页** —— 对照原版 App 的地图页，卡片里那块 200 高的小图
-    /// 看车在哪个区还行，看周边路网就太小了。全屏页里才有围栏、轨迹、导航。
     private func toggleMap() {
         guard hasCoord else {
             e.log("⚠ 还没有车辆坐标，先点一次刷新")
@@ -8298,235 +8775,255 @@ struct MainView: View {
         e.log("▶ 打开地图页")
     }
 
-    private var statusCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(armedText)
-                        .font(.system(size: 26, weight: .bold))
-                        .foregroundColor(armedColor)
-                    Spacer()
-                    // 1.30：把「车门」和「车辆状态」放到「已锁车」右边的空位上。
-                    // 以前门位单独占一行，标题右侧一大片空白，扫一眼只能看到锁没锁。
-                    HStack(spacing: 6) {
-                        if e.vehStateShown {
-                            stateBadge(e.vehStateText, color: vehStateColor)
-                        }
-                        stateBadge(doorBadgeText, color: doorColor)
-                        if e.acting {
-                            ProgressView()
-                                .progressViewStyle(CircularProgressViewStyle(tint: UI.accent))
-                        }
-                    }
+    private var distShort: String {
+        let t = e.distText
+        if t.isEmpty { return "--" }
+        if let r = t.range(of: "（") { return String(t[..<r.lowerBound]) }
+        return t
+    }
+
+    /// 状态大字下面的一行：车名 · 车况 · 门位
+    private var subLine: String {
+        let name = e.devName.isEmpty ? "未绑定车辆" : e.devName
+        let veh = e.vehStateShown ? e.vehStateText : "车况未知"
+        let door = e.doorShown ? (e.doorAlert ? "车门开着" : "车门全关") : "车门 —"
+        return "\(name) · \(veh) · \(door)"
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    heroBlock
+                    metricsBlock
+                    actionBlock
+                    miniBlock
+                    autoBlock
+                    refreshButton
+                    footer
                 }
-
-                Text(e.devName.isEmpty ? "未绑定车辆" : e.devName)
-                    .font(.system(size: 13))
-                    .foregroundColor(UI.dim)
-
-                Divider().background(UI.line)
-
-                HStack(spacing: 18) {
-                    statItem("蓝牙",
-                             e.connected ? "已连接" : "未连接",
-                             e.connected ? UI.ok : UI.dim)
-                    statItem("信号",
-                             e.rssi > -120 ? "\(e.rssi) dBm" : "--",
-                             e.rssi >= Int(thr) ? UI.ok : UI.dim)
-                    statItem("判据",
-                             e.geoActive ? "定位" : "蓝牙",
-                             e.geoActive ? UI.ok : UI.dim)
+                .padding(.bottom, 26)
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Text("五菱控车")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(UI.text)
                 }
-
-                if !e.distText.isEmpty {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(e.distText)
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundColor(e.geoActive ? UI.ok : UI.dim)
-                        Spacer()
-                        Text(e.locText)
-                            .font(.system(size: 11))
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button {
+                        Haptic.tap()
+                        showSettings = true
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 16, weight: .medium))
                             .foregroundColor(UI.dim)
                     }
-                }
-
-                if !e.lastResult.isEmpty {
-                    // 1.48：成功绿、失败橙。以前一律灰色小字，「启动成功」和
-                    // 「启动超时」长得一模一样，扫一眼看不出成没成。
-                    Text(e.lastResult)
-                        .font(.system(size: 12, weight: e.lastResult.hasPrefix("✓") ? .semibold : .regular))
-                        .foregroundColor(e.lastResult.hasPrefix("✓") ? UI.ok
-                                         : (e.lastResult.hasPrefix("✗") ? UI.warn : UI.dim))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                // 1.32：车辆所在地名。没填高德 key、或还没解析出来时，整行不显示。
-                // 1.33：整行可点 —— 直接跳到地图看车在哪。右侧给个小箭头，免得看不出来能点。
-                // 1.34：不再跳外部 App，改成在下面展开 App 内置的地图。
-                // 地名还没解析出来（没网 / 配额用完）时退成「查看车辆位置」，
-                // 只要拿到过坐标就仍然能展开地图，不让这个入口依赖高德。
-                if !e.placeText.isEmpty || hasCoord {
-                    Button(action: { toggleMap() }) {
-                        HStack(spacing: 6) {
-                            Image(systemName: "mappin.and.ellipse")
-                                .font(.system(size: 11))
-                                .foregroundColor(e.placeText.isEmpty ? UI.dim : UI.accent)
-                            Text(e.placeText.isEmpty ? "查看车辆位置" : e.placeText)
-                                .font(.system(size: 12))
-                                .foregroundColor(UI.dim)
-                                .lineLimit(1)
-                            Spacer(minLength: 0)
-                            Image(systemName: "arrow.up.left.and.arrow.down.right")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundColor(UI.dim.opacity(0.7))
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                }
-
-                // 1.35：这里原来挂的是 200 高的小地图，现在点地名直接进全屏地图页，
-                // 小图不再在这里展开（CarMapView 留着，别处还能用）。
-
-                // 门位已并到标题行右侧的徽标里（1.30），这里不再单独占一行
-
-                // 「为什么现在不动手」。1.22 新增：以前这个理由只写进日志，
-                // 用户想知道「刚才走近了为什么没开锁」必须去诊断页翻。
-                if !e.whyText.isEmpty {
-                    HStack(spacing: 7) {
-                        // 与色点对齐，但不画点，避免和门位那一行抢注意力
-                        Color.clear.frame(width: 7, height: 1)
-                        Text(e.whyText)
-                            .font(.system(size: 11))
-                            .foregroundColor(e.whyText.hasPrefix("⚠") ? UI.warn : UI.dim)
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                    }
-                }
-
-                // 1.31：手动刷新不再置灰。自动刷新已经降到 5 分钟，这个按钮就是
-                // 用户想看最新状态时的唯一手段 —— 灰着不让人点，等于把兜底也拿走了。
-                GhostButton(title: e.refreshing ? "读取中…" : "刷新车辆状态",
-                            color: UI.accent,
-                            enabled: !e.refreshing) {
-                    // 1.41：203100 就是原版「强制查设备状态」（queryDevStForce），
-                    // 1.47 起只发这一条（不再空挂 303598 等 65 秒）
-                    e.manualRefresh()
-                }
-
-                // 1.44：刷完给一句话结论。以前结论只进日志，卡片上毫无反馈，
-                // 用户只能盯着没变的数字猜「到底刷没刷、是不是坏了」。
-                if !e.refreshNote.isEmpty {
-                    HStack(spacing: 6) {
-                        Text(e.refreshNote)
-                            .font(.system(size: 11))
-                            .foregroundColor(e.refreshNote.hasPrefix("✓") ? UI.ok
-                                             : (e.refreshNote.hasPrefix("✗") ? UI.warn : UI.dim))
-                            .fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 0)
-                    }
+                    .accessibilityLabel("设置")
                 }
             }
+            .sheet(isPresented: $showSettings) {
+                SettingsView().environmentObject(e)
+            }
+        }
+        .navigationViewStyle(.stack)
+        .fullScreenCover(isPresented: $showMapPage) {
+            MapPage(isPresented: $showMapPage)
+                .environmentObject(e)
         }
     }
 
-    /// 门位颜色：没数据灰、有门开着橙、全关绿
-    private var doorColor: Color {
-        if !e.doorShown { return UI.dim }
-        return e.doorAlert ? UI.warn : UI.ok
-    }
+    // MARK: 状态区（无卡片）
 
-    /// 标题行右侧的车门徽标。写成「车门 全关」而不是整句，是为了和车辆状态并排不折行。
-    private var doorBadgeText: String {
-        if !e.doorShown { return "车门 —" }
-        return e.doorAlert ? "车门 开着" : "车门 全关"
-    }
-
-    /// 车辆状态徽标颜色：熄火灰、ACC 橙、启动与行驶绿
-    private var vehStateColor: Color {
-        guard e.vehStateShown else { return UI.dim }
-        switch e.vehStateText {
-        case "行驶中", "已启动": return UI.ok
-        case "ACC 通电":        return UI.warn
-        default:                return UI.dim
-        }
-    }
-
-    private func stateBadge(_ text: String, color: Color) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .medium))
-            .foregroundColor(color)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(color.opacity(0.45), lineWidth: 0.8)
-            )
-            .fixedSize()
-    }
-
-    private func statItem(_ t: String, _ v: String, _ c: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(t).font(.system(size: 11)).foregroundColor(UI.dim)
-            Text(v).font(.system(size: 14, weight: .semibold)).foregroundColor(c)
-        }
-    }
-
-    // MARK: 操作
-
-    private var actionCard: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                // 1.52：执行中给出状态并禁用，跟「启动中…/熄火中…」一致。
-                // 以前这两个按钮没有禁用态，连点会被 acting 静默丢掉一条，
-                // 用户看到的是「点了没反应」。
-                BigButton(title: e.acting ? "开锁中…" : "开锁",
-                          subtitle: Logic.modeName(e.chMode),
-                          color: UI.accent,
-                          enabled: !e.acting) {
-                    e.manual(unlock: true)
-                }
-                BigButton(title: e.acting ? "锁车中…" : "锁车",
-                          subtitle: Logic.modeName(e.chMode),
-                          color: UI.warn,
-                          enabled: !e.acting) {
-                    e.manual(unlock: false)
-                }
-            }
-            // 1.27：仅蓝牙模式下这四个按钮一起置灰。
-            // 它们全是纯网络指令，留着可点就等于「纯蓝牙」名不副实。
-            HStack(spacing: 10) {
-                GhostButton(title: "网络开锁", color: UI.accent,
-                            enabled: e.chMode != Logic.MODE_BLE) {
-                    e.netOnly(unlock: true)
-                }
-                GhostButton(title: "网络锁车", color: UI.warn,
-                            enabled: e.chMode != Logic.MODE_BLE) {
-                    e.netOnly(unlock: false)
-                }
-            }
-            // 1.48：两个按钮在执行期间都变灰并换文案。以前点下去除了右上角
-            // 那个小转圈没有任何硬反馈，手一抖就会再点一次、发第二条指令。
-            HStack(spacing: 10) {
-                GhostButton(title: e.engineBusy == "start" ? "启动中…" : "一键启动",
-                            color: UI.ok,
-                            enabled: e.chMode != Logic.MODE_BLE && e.engineBusy.isEmpty) {
-                    engineStart = true
-                    showEngine = true
-                }
-                GhostButton(title: e.engineBusy == "stop" ? "熄火中…" : "熄火",
-                            color: UI.dim,
-                            enabled: e.chMode != Logic.MODE_BLE && e.engineBusy.isEmpty) {
-                    engineStart = false
-                    showEngine = true
-                }
-            }
-            Text("通道按上面「指令通道」的设置走：智能＝蓝牙优先、够不着转网络；"
-                + "仅蓝牙＝不发任何网络指令（这四个网络按钮会变灰）；仅网络＝全走云端。")
-                .font(.system(size: 11))
+    private var heroBlock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text("当前状态")
+                .font(.system(size: 11, weight: .semibold))
+                .tracking(1.1)
                 .foregroundColor(UI.dim)
-                .frame(maxWidth: .infinity, alignment: .leading)
+
+            HStack(spacing: 11) {
+                Circle()
+                    .fill(armedColor)
+                    .frame(width: 9, height: 9)
+                    .padding(.leading, 1)
+                Text(armedText)
+                    .font(.system(size: 38, weight: .bold))
+                    .tracking(-0.6)
+                    .foregroundColor(UI.text)
+            }
+            .padding(.top, 9)
+
+            Text(subLine)
+                .font(.system(size: 13))
+                .foregroundColor(UI.dim)
+                .padding(.top, 8)
+
+            if !e.placeText.isEmpty || hasCoord {
+                Button(action: { toggleMap() }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "mappin")
+                            .font(.system(size: 13))
+                            .foregroundColor(UI.dim)
+                        Text(e.placeText.isEmpty ? "查看车辆位置" : e.placeText)
+                            .font(.system(size: 13))
+                            .foregroundColor(UI.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(UI.dim.opacity(0.55))
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainButtonStyle())
+                .padding(.top, 15)
+            }
+
+            if !e.lastResult.isEmpty {
+                noteLine(e.lastResult,
+                         color: e.lastResult.hasPrefix("✓") ? UI.ok
+                             : (e.lastResult.hasPrefix("✗") ? UI.warn : UI.dim),
+                         bold: e.lastResult.hasPrefix("✓"))
+                    .padding(.top, 11)
+            }
+
+            // 「为什么现在不动手」只在有提醒时才出现
+            if e.whyText.hasPrefix("⚠") {
+                noteLine(e.whyText, color: UI.warn, bold: false)
+                    .padding(.top, 8)
+            }
+
+            if !e.refreshNote.isEmpty {
+                noteLine(e.refreshNote,
+                         color: e.refreshNote.hasPrefix("✓") ? UI.ok
+                             : (e.refreshNote.hasPrefix("✗") ? UI.warn : UI.dim),
+                         bold: false)
+                    .padding(.top, 8)
+            }
         }
+        .padding(.horizontal, 20)
+        .padding(.top, 12)
+    }
+
+    private func noteLine(_ text: String, color: Color, bold: Bool) -> some View {
+        Text(text)
+            .font(.system(size: 12, weight: bold ? .semibold : .regular))
+            .foregroundColor(color)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: 三格指标（细线分隔）
+
+    private var metricsBlock: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(UI.line).frame(height: 1)
+            HStack(spacing: 0) {
+                metricCell(value: e.connected ? "已连接" : "未连接",
+                           label: "蓝牙",
+                           dot: e.connected ? UI.ok : nil,
+                           isFirst: true)
+                metricDivider
+                metricCell(value: e.rssi > -120 ? "\(e.rssi) dBm" : "--",
+                           label: "信号 · 门限 \(Int(Store.shared.thr))",
+                           dot: nil)
+                metricDivider
+                metricCell(value: distShort,
+                           label: "与车的距离",
+                           dot: nil)
+            }
+            Rectangle().fill(UI.line).frame(height: 1)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 19)
+    }
+
+    private var metricDivider: some View {
+        Rectangle()
+            .fill(UI.line)
+            .frame(width: 1)
+            .padding(.vertical, 15)
+            .padding(.leading, 14)
+    }
+
+    private func metricCell(value: String, label: String, dot: Color?, isFirst: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(value)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(UI.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+            HStack(spacing: 4) {
+                if let d = dot {
+                    Circle().fill(d).frame(width: 5, height: 5)
+                }
+                Text(label)
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, isFirst ? 0 : 14)
+        .padding(.vertical, 14)
+    }
+
+    // MARK: 主操作
+
+    private var actionBlock: some View {
+        HStack(spacing: 10) {
+            BigButton(title: (e.acting && e.actingDir == 1) ? "开锁中…" : "开锁",
+                      icon: "lock.open.fill",
+                      kind: .primary,
+                      busy: e.acting && e.actingDir == 1) {
+                e.manual(unlock: true)
+            }
+            BigButton(title: (e.acting && e.actingDir == 2) ? "锁车中…" : "锁车",
+                      icon: "lock.fill",
+                      kind: .neutral,
+                      busy: e.acting && e.actingDir == 2) {
+                e.manual(unlock: false)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 18)
+    }
+
+    // MARK: 次要操作（灰色图标条）
+
+    private var canNet: Bool { return e.chMode != Logic.MODE_BLE }
+
+    private var miniBlock: some View {
+        HStack(spacing: 0) {
+            miniButton(title: e.engineBusy == "start" ? "启动中…" : "一键启动",
+                       icon: "power",
+                       enabled: canNet && e.engineBusy.isEmpty) {
+                engineStart = true
+                showEngine = true
+            }
+            miniButton(title: e.engineBusy == "stop" ? "熄火中…" : "熄火",
+                       icon: "power.circle",
+                       enabled: canNet && e.engineBusy.isEmpty) {
+                engineStart = false
+                showEngine = true
+            }
+            miniButton(title: "网络开锁",
+                       icon: "cloud",
+                       enabled: canNet) {
+                e.netOnly(unlock: true)
+            }
+            miniButton(title: "网络锁车",
+                       icon: "cloud",
+                       enabled: canNet) {
+                e.netOnly(unlock: false)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.top, 6)
         .alert(isPresented: $showEngine) {
             Alert(
                 title: Text(engineStart ? "远程启动发动机？" : "远程熄火？"),
@@ -8541,463 +9038,108 @@ struct MainView: View {
         }
     }
 
-    // MARK: 定位
-
-    /// 定位卡片（1.50）。
-    ///
-    /// 原来这里有「走远自动锁车」和「后台持续定位」两个开关 —— 都随 GPS 判距一起删了
-    /// （原因见 `Store.geoOn`）。现在定位在自动判定里彻底退场：这张卡只显示一次
-    /// 距车距离和定位状态，给「车停哪了、离我多远」这类一眼要看的信息。
-    /// 要看实时位置去地图页，那里有独立的定位，用完就停。
-    private var locCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(text: "定位")
-
-                Text(e.distText.isEmpty ? "还没有定位数据 · 地图页可看实时位置" : e.distText)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundColor(UI.dim)
-
-                Text("定位不再参与开关锁判定。离开只看「蓝牙断开 + 离开 \(Store.shared.awaySeconds) 秒」，"
-                    + "不取 GPS、不申请后台定位，也不会因为 GPS 漂移把你判成「走远了」。")
+    private func miniButton(title: String, icon: String, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: {
+            Haptic.tap()
+            action()
+        }) {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 17, weight: .medium))
+                Text(title)
                     .font(.system(size: 11))
-                    .foregroundColor(UI.dim)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                if !e.locText.isEmpty {
-                    Text(e.locText)
-                        .font(.system(size: 11))
-                        .foregroundColor(UI.dim)
-                }
             }
+            .foregroundColor(enabled ? UI.dim : UI.dim.opacity(0.35))
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(!enabled)
     }
 
     // MARK: 自动模式
 
-    private var autoCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("自动靠近开锁 / 离开落锁")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundColor(UI.text)
-                        Text("蓝牙优先：连上车机就判开锁；断开后离开满 \(Store.shared.awaySeconds) 秒才锁车，不取 GPS")
-                            .font(.system(size: 11))
-                            .foregroundColor(UI.dim)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    Spacer()
-                    Toggle("", isOn: Binding(
-                        get: { e.running },
-                        set: { on in
-                            if on { e.start() } else { e.stop() }
-                        }
-                    ))
-                    .labelsHidden()
-                    .toggleStyle(SwitchToggleStyle(tint: UI.accent))
-                }
+    private var autoBlock: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(UI.line).frame(height: 1)
 
-                if !e.powerText.isEmpty {
-                    Text(e.powerText)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundColor(UI.ok)
-                }
-
-                if e.armedKnown && e.rssi > -120 {
-                    Text(e.connected
-                         ? "已连车机，信号 \(e.rssi)dBm，门限 \(Int(thr))dBm"
-                         : "未连接，到达车边会自动重连")
-                        .font(.system(size: 11))
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("自动模式")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(UI.text)
+                    Text(e.running
+                         ? (e.connected ? "已连车机 · 信号 \(e.rssi) dBm" : "未连接 · 到车边自动重连")
+                         : "已关闭 · 只能用按钮手动控车")
+                        .font(.system(size: 12))
                         .foregroundColor(UI.dim)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
                 }
-
-                Divider().background(UI.line)
-
-                toggleRow("自动刷新车辆状态",
-                          "蓝牙断着时每 5 分钟查一次；蓝牙连着靠状态帧刷新，一次都不联网",
-                          isOn: Binding(get: { e.autoRefreshEnabled },
-                                        set: { e.setAutoRefresh($0) }))
-
-                // 1.47：状态推送（3011 端口订阅）。原版 `SendTcpStatus` 用的就是这条，
-                // 车机每上报一次服务端就推一次，8 秒一个心跳保活 —— 这才是真·实时，
-                // 不是靠高频轮询凑出来的「准实时」。
-                toggleRow("状态推送（实时）",
-                          "订阅车机状态推送，车一上报手机立刻更新；关掉就退回 5 分钟自动刷新",
-                          isOn: Binding(get: { e.liveLinkOn },
-                                        set: { e.setLiveLink($0) }))
-
-                if !e.liveNote.isEmpty {
-                    HStack(spacing: 6) {
-                        Text(e.liveNote)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundColor(e.liveNote.hasPrefix("推送") || e.liveNote.hasPrefix("轮询正常")
-                                             ? UI.ok : UI.warn)
-                        Spacer(minLength: 0)
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(
+                    get: { e.running },
+                    set: { on in
+                        if on { e.start() } else { e.stop() }
                     }
-                }
-
-                // 1.33：高德 key 改成内置 + 隐藏入口。
-                // 内置 key 已经能显示地名，日常不需要看见这一行；长按最底下的版本号才展开。
-                // 展开后填了就以填的为准，清空就退回内置值。
-                if showAmapKey {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Text("高德 Key")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(UI.text)
-                            Spacer(minLength: 8)
-                            Text(Store.shared.amapKeyIsBuiltin ? "内置" : "已自定义")
-                                .font(.system(size: 11))
-                                .foregroundColor(Store.shared.amapKeyIsBuiltin ? UI.dim : UI.ok)
-                        }
-                        TextField("留空使用内置 key", text: Binding(
-                            get: { Store.shared.str(StoreKey.amapKey) },
-                            set: {
-                                Store.shared.put(StoreKey.amapKey, $0)
-                                e.resetPlaceCache()
-                            }))
-                            .font(.system(size: 12))
-                            .multilineTextAlignment(.trailing)
-                            .foregroundColor(UI.dim)
-                            // iOS 14 兼容：不能用 textInputAutocapitalization（15+）
-                            .autocapitalization(.none)
-                            .disableAutocorrection(true)
-                        Text("只用于「经纬度 → 地名」，不上传任何车辆信息。清空这一栏就恢复内置 key。")
-                            .font(.system(size: 11))
-                            .foregroundColor(UI.dim)
-                            .fixedSize(horizontal: false, vertical: true)
-
-                        Divider()
-                            .background(UI.line)
-                            .padding(.vertical, 2)
-
-                        // 1.36：万一某台车机给的本来就不是 WGS-84，校正后反而偏，
-                        // 这里能立刻关掉，不用等新版。默认开。
-                        Toggle(isOn: Binding(
-                            get: { Store.shared.flag(StoreKey.coordFix, true) },
-                            set: {
-                                Store.shared.putFlag(StoreKey.coordFix, $0)
-                                e.resetPlaceCache()
-                                e.log($0 ? "▶ 坐标校正：开（WGS-84 → GCJ-02）"
-                                         : "· 坐标校正：关（按原样显示）")
-                            })) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("坐标校正")
-                                    .font(.system(size: 14, weight: .medium))
-                                    .foregroundColor(UI.text)
-                                Text("车机给的是 GPS 原始坐标，地图要火星坐标。正常情况保持开启。")
-                                    .font(.system(size: 11))
-                                    .foregroundColor(UI.dim)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        }
-                        .toggleStyle(SwitchToggleStyle(tint: UI.ok))
-                    }
-                }
-
-                // 指令通道（1.26）：用户要的「纯蓝牙 / 自由选择 / 一起共用」。
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("指令通道")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(UI.text)
-                        Spacer()
-                        Text(Logic.modeName(e.chMode))
-                            .font(.system(size: 11))
-                            .foregroundColor(UI.accent)
-                    }
-
-                    Picker("", selection: Binding(
-                        get: { e.chMode },
-                        set: { e.setChMode($0) }
-                    )) {
-                        Text("智能").tag(Logic.MODE_SMART)
-                        Text("仅蓝牙").tag(Logic.MODE_BLE)
-                        Text("仅网络").tag(Logic.MODE_NET)
-                    }
-                    .pickerStyle(SegmentedPickerStyle())
-
-                    Text(modeHint(e.chMode))
-                        .font(.system(size: 10))
-                        .foregroundColor(UI.dim)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                toggleRow("连上即开",
-                          "蓝牙一连上车机就下发开锁，不等信号强度、不等车机状态帧。治罚站最有效，"
-                          + "代价是蓝牙能穿墙：车在楼下、人在楼上，链路重连过一次也会开。"
-                          + "另有止损：连上后第一个读数弱于 -85dBm 就不开。",
-                          isOn: Binding(get: { e.connectUnlockEnabled }, set: { e.setConnectUnlock($0) }))
-
-                if e.chMode == Logic.MODE_SMART {
-                    toggleRow("双通道竞速",
-                              "开锁 / 锁车时蓝牙与网络同时下发，谁先回执算谁。两条都是幂等指令，不会多锁一次。",
-                              isOn: Binding(get: { e.raceEnabled }, set: { e.setRace($0) }))
-                }
-
-                // 1.50：「离车较远时降低定位精度」随走远锁车一起删了。
-                // 那个开关只在自动判距时有用；定位现在不参与判定，留着只是个不再生效的开关。
-
-                toggleRow("通知与震动",
-                          "自动锁车发一条带距离的通知，开锁轻震一下；连续 3 次锁不上会发强提醒。",
-                          isOn: Binding(get: { e.notifyEnabled }, set: { e.setNotify($0) }))
-
-                toggleRow("门没关好不锁车",
-                          "车机会报门位。有门开着就不下发锁车指令，关好后自动补锁，并弹一条可「仍然锁车」的提醒。",
-                          isOn: Binding(get: { e.doorGuardEnabled }, set: { e.setDoorGuard($0) }))
-            }
-        }
-    }
-
-    /// 通道模式的说明。三句话分别回答：为什么这样选、代价是什么。
-    private func modeHint(_ m: Int) -> String {
-        switch m {
-        case Logic.MODE_BLE:
-            return "一条网络指令都不发：最省流量，也不受云端抖动影响。代价是蓝牙连不上时这一笔就放弃，"
-                + "离开判定完全靠「蓝牙断开够久」。"
-        case Logic.MODE_NET:
-            return "指令全走云端，人在车外也能用，但通常要 3~10 秒。蓝牙仍然连着 —— "
-                + "车锁和门位只能从车机状态帧读，断了就没有判定依据。"
-        default:
-            return "蓝牙优先：够得着就本地下发（0.2 秒），够不着自动转网络；两条都够时并发，谁先回算谁。"
-        }
-    }
-
-    private func toggleRow(_ title: String, _ hint: String, isOn: Binding<Bool>) -> some View {        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(title)
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundColor(UI.text)
-                Text(hint)
-                    .font(.system(size: 10))
-                    .foregroundColor(UI.dim)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            Spacer()
-            Toggle("", isOn: isOn)
+                ))
                 .labelsHidden()
                 .toggleStyle(SwitchToggleStyle(tint: UI.accent))
-        }
-    }
-
-    // MARK: 洗车 / 代客模式
-
-    private var washCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(text: "洗车 / 代客模式")
-
-                Text("洗车、代客泊车时车辆会反复移动，自动判定就会不停开锁关锁。暂停期间只停自动逻辑，手动按钮照常可用；到点自动恢复。")
-                    .font(.system(size: 11))
-                    .foregroundColor(UI.dim)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text(e.washText.isEmpty ? "当前：未开启" : "当前：\(e.washText)")
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundColor(e.washText.isEmpty ? UI.dim : UI.ok)
-
-                HStack(spacing: 10) {
-                    GhostButton(title: "暂停 30 分钟", color: UI.accent) {
-                        e.setWash(minutes: 30)
-                    }
-                    GhostButton(title: "立即恢复", color: UI.dim) {
-                        e.setWash(minutes: 0)
-                    }
-                }
             }
-        }
-    }
+            .padding(.vertical, 15)
 
-    // MARK: 开锁表现（罚站率）
+            Rectangle().fill(UI.line).frame(height: 1)
 
-    private var statsCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    SectionTitle(text: "开锁表现")
-                    Spacer()
-                    Button("清空") { e.resetStats() }
-                        .font(.system(size: 12))
-                        .foregroundColor(UI.dim)
-                }
-
-                Text(e.statsText.isEmpty ? Stats.summary() : e.statsText)
-                    .font(.system(size: 12, design: .monospaced))
-                    .foregroundColor(UI.text)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text("罚站率 =（超过 3 秒才开 + 没开成）/ 总次数。行业参考：UWB 约 1%，纯蓝牙约 10%。只统计自动开锁。")
-                    .font(.system(size: 10))
-                    .foregroundColor(UI.dim)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-    }
-
-    // MARK: 参数
-
-    private var sliderCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 20) {
-                SectionTitle(text: "距离与延时")
-
-                SliderRow(title: "靠近门限（当前不参与开锁）",
-                          unit: " 米",
-                          value: $geoNear,
-                          range: 5 ... 30,
-                          step: 1,
-                          hint: "1.28 起定位不再参与开锁判定，这一项留着只是给旧逻辑备用。现在开锁只看蓝牙：要么「连上即开」，要么信号到门限。")
-
-                SliderRow(title: "开锁信号门限",
-                          unit: " dBm",
-                          value: $thr,
-                          range: -95 ... -45,
-                          step: 1,
-                          hint: "主要判据。连着车机、信号强于此值就算「在车旁」，直接开锁。这个值比定位准得多：贴车约 -55~-70，隔一堵墙就掉到 -85 以下。")
-
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("离开判定：蓝牙断开满 \(Store.shared.awaySeconds) 秒")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(UI.text)
-                    Text("「蓝牙断开」就是人走开的证据，不需要 GPS。断开后立刻连上（下车开后备箱、"
-                        + "在车边接个电话）会重新计时，所以不会刚下车就把车锁了。"
-                        + "1.50 删掉了原来的 GPS 100 米判据：城区漂移会误判，车机 183 秒才上报一次，"
-                        + "拿不到锁态还会反复重发。")
-                        .font(.system(size: 11))
-                        .foregroundColor(UI.dim)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                SliderRow(title: "蓝牙锁车最远信号",
-                          unit: " dBm",
-                          value: $bleThr,
-                          range: -95 ... -70,
-                          step: 1,
-                          hint: "信号弱于此值就算「蓝牙已经没了」，开始计时「离开多久」。低于 -90 基本等于穿墙后的残留链路，不能当成人在车边。")
-
-                Button {
-                    e.refreshStatus()
-                } label: {
-                    Text("刷新车辆状态")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(UI.accent)
-                }
-            }
-        }
-        .onChange(of: thr) { v in Store.shared.thr = Int(v) }
-        .onChange(of: bleThr) { v in Store.shared.bleLockThr = Int(v) }
-        .onChange(of: geoNear) { v in
-            Store.shared.geoNearM = v
-            // 离开门限跟着走，保持「至少 2 倍」，否则死区会被挤没
-            Store.shared.geoFarM = max(v * 2, v + 10)
-        }
-    }
-
-    // MARK: 日志
-
-    private var consoleCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    SectionTitle(text: "运行日志")
-                    Spacer()
-                    Button("清空") { e.clearLog() }
-                        .font(.system(size: 12))
-                        .foregroundColor(UI.dim)
-                }
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 2) {
-                            ForEach(Array(e.logs.enumerated()), id: \.offset) { idx, line in
-                                Text(line)
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundColor(logColor(line))
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .id(idx)
-                            }
-                        }
-                    }
-                    .frame(height: 190)
-                    .onChange(of: e.logs.count) { _ in
-                        if let last = e.logs.indices.last {
-                            withAnimation { proxy.scrollTo(last, anchor: .bottom) }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    private func logColor(_ s: String) -> Color {
-        if s.contains("✗") { return UI.bad }
-        if s.contains("✓") { return UI.ok }
-        if s.contains("◇") || s.contains("▶") { return UI.accent }
-        if s.contains("⚠︎") { return UI.warn }
-        return UI.text.opacity(0.82)
-    }
-
-    // MARK: 账号
-
-    /// 换账号的入口。刻意放在最底下：日常用车不该被它干扰，但要找的时候一定找得到。
-    ///
-    /// 这里不提供「同时忘记车机」：iOS 只认系统分配的 identifier，车机又不广播，
-    /// 一旦清掉很可能再也扫不回来（Android 还能按 MAC 重连，iOS 没这条路）。
-    private var accountCard: some View {
-        Card {
-            VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(text: "账号")
-
-                HStack(alignment: .center) {
-                    Text(e.accountText.isEmpty ? "未登录" : e.accountText)
-                        .font(.system(size: 16, weight: .semibold))
+            Button(action: {
+                Haptic.tap()
+                showSettings = true
+            }) {
+                HStack(spacing: 8) {
+                    Text("自动开关与参数")
+                        .font(.system(size: 15, weight: .medium))
                         .foregroundColor(UI.text)
                     Spacer()
-                    Button {
-                        showLogout = true
-                    } label: {
-                        Text("退出登录")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(UI.bad)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 7)
-                            .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .stroke(UI.bad.opacity(0.45), lineWidth: 1)
-                            )
-                    }
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(UI.dim.opacity(0.55))
                 }
-
-                Text("换账号请先退出登录。已记住的车机会保留，不用重新配对。")
-                    .font(.system(size: 11))
-                    .foregroundColor(UI.dim)
-
-                Text(MainView.versionText)
-                    .font(.system(size: 11))
-                    .foregroundColor(UI.dim.opacity(0.8))
-                    // 1.33：隐藏入口。长按 1.2 秒展开 / 收起「高德 Key」。
-                    // 平时不显示，避免设置页被一串 32 位字符占着。
-                    .onLongPressGesture(minimumDuration: 1.2) {
-                        withAnimation { showAmapKey.toggle() }
-                        if !showAmapKey { UIApplication.shared.sendAction(
-                            #selector(UIResponder.resignFirstResponder),
-                            to: nil, from: nil, for: nil) }
-                    }
-                    .contentShape(Rectangle())
+                .padding(.vertical, 15)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(PlainButtonStyle())
         }
-        .actionSheet(isPresented: $showLogout) {
-            ActionSheet(
-                title: Text("退出登录"),
-                message: Text("当前账号 \(e.accountText)\n\n"
-                    + "退出后会关闭自动模式、断开蓝牙并清除登录信息，下次使用要重新输入密码。"),
-                buttons: [
-                    .destructive(Text("退出登录")) { e.logout() },
-                    .cancel(Text("取消"))
-                ]
-            )
+        .padding(.horizontal, 20)
+        .padding(.top, 6)
+    }
+
+    // MARK: 刷新与页脚
+
+    private var refreshButton: some View {
+        Button(action: {
+            Haptic.tap()
+            e.manualRefresh()
+        }) {
+            Text(e.refreshing ? "读取中…" : "刷新车辆状态")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(e.refreshing ? UI.dim : UI.accent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 18)
+                .contentShape(Rectangle())
         }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(e.refreshing)
+        .padding(.horizontal, 20)
+        .padding(.top, 4)
+    }
+
+    private var footer: some View {
+        Text("作者：胖胖胖 · 微信 zhengyongfu")
+            .font(.system(size: 11))
+            .foregroundColor(UI.dim.opacity(0.75))
+            .frame(maxWidth: .infinity)
+            .padding(.top, 2)
+            .padding(.horizontal, 20)
     }
 }
 
@@ -9061,6 +9203,611 @@ struct CarMapView: UIViewRepresentable {
                                             latitudinalMeters: 500,
                                             longitudinalMeters: 500),
                          animated: false)
+        }
+    }
+}
+
+
+// ==========================================================================
+//  SXKC/UI/SettingsView.swift  ——  设置页与子页面
+// ==========================================================================
+
+// MARK: - 设置主页（1.60 极简）
+
+/// 设置页重排：分组标题放到卡片外，卡片只保留细描边与分隔线；
+/// 去掉彩色图标底块，图标统一用灰色线性符号。
+struct SettingsView: View {
+    @EnvironmentObject var e: AutoEngine
+    @Environment(\.presentationMode) private var pm
+    @AppStorage(StoreKey.theme) private var themeMode = ThemeMode.system.rawValue
+    @State private var showDiag = false
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    appearanceBlock
+                    autoBlock
+                    channelBlock
+                    moreBlock
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 28)
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .principal) {
+                    Text("设置")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundColor(UI.text)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { pm.wrappedValue.dismiss() }
+                        .font(.system(size: 15))
+                        .foregroundColor(UI.accent)
+                }
+            }
+            .sheet(isPresented: $showDiag) {
+                DiagView().environmentObject(e)
+            }
+        }
+        .navigationViewStyle(.stack)
+        .accentColor(UI.accent)
+        .preferredColorScheme((ThemeMode(rawValue: themeMode) ?? .system).scheme)
+    }
+
+    private func sectionLabel(_ t: String) -> some View {
+        Text(t)
+            .font(.system(size: 11, weight: .semibold))
+            .tracking(1.1)
+            .foregroundColor(UI.dim)
+            .padding(.horizontal, 6)
+            .padding(.top, 18)
+            .padding(.bottom, 8)
+    }
+
+    private var hairline: some View {
+        Rectangle().fill(UI.line).frame(height: 1)
+    }
+
+    // MARK: 外观
+
+    private var appearanceBlock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionLabel("外观")
+            Card(padding: 12) {
+                Picker("", selection: Binding(
+                    get: { themeMode },
+                    set: { v in
+                        Haptic.tap()
+                        themeMode = v
+                    }
+                )) {
+                    ForEach(ThemeMode.allCases) { m in
+                        Text(m.title).tag(m.rawValue)
+                    }
+                }
+                .pickerStyle(SegmentedPickerStyle())
+            }
+        }
+    }
+
+    // MARK: 自动模式
+
+    private var autoBlock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionLabel("自动模式")
+            Card(padding: 14) {
+                VStack(alignment: .leading, spacing: 0) {
+                    ToggleRow(title: "自动靠近开锁 / 离开落锁",
+                              hint: "蓝牙优先：连上车机就判开锁；断开后离开满 \(Store.shared.awaySeconds) 秒才锁车，不取 GPS",
+                              isOn: Binding(get: { e.running }, set: { on in
+                                  if on { e.start() } else { e.stop() }
+                              }))
+                    hairline
+                    ToggleRow(title: "自动刷新车辆状态",
+                              hint: "蓝牙断着时每 5 分钟查一次；连着靠状态帧刷新，不联网",
+                              isOn: Binding(get: { e.autoRefreshEnabled },
+                                            set: { e.setAutoRefresh($0) }))
+                    hairline
+                    ToggleRow(title: "状态推送（实时）",
+                              hint: "订阅车机推送，车一上报立刻更新；关掉退回 5 分钟自动刷新",
+                              isOn: Binding(get: { e.liveLinkOn },
+                                            set: { e.setLiveLink($0) }))
+                    hairline
+                    ToggleRow(title: "连上即开",
+                              hint: "一连上就下发开锁，不等信号强度；首个读数弱于 -85dBm 则不开",
+                              isOn: Binding(get: { e.connectUnlockEnabled },
+                                            set: { e.setConnectUnlock($0) }))
+                    hairline
+                    if e.chMode == Logic.MODE_SMART {
+                        ToggleRow(title: "双通道竞速（自动触发）",
+                                  hint: "自动指令蓝牙与网络同时发；手动点击始终双通道，不受此开关影响",
+                                  isOn: Binding(get: { e.raceEnabled }, set: { e.setRace($0) }))
+                        hairline
+                    }
+                    ToggleRow(title: "通知与震动",
+                              hint: "自动锁车发通知，开锁轻震；连续 3 次锁不上强提醒",
+                              isOn: Binding(get: { e.notifyEnabled }, set: { e.setNotify($0) }))
+                    hairline
+                    ToggleRow(title: "门没关好不锁车",
+                              hint: "有门开着不下发锁车，关好后自动补锁",
+                              isOn: Binding(get: { e.doorGuardEnabled }, set: { e.setDoorGuard($0) }))
+
+                    if !e.liveNote.isEmpty {
+                        Text(e.liveNote)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundColor(e.liveNote.hasPrefix("推送") || e.liveNote.hasPrefix("轮询正常")
+                                             ? UI.ok : UI.warn)
+                            .padding(.top, 8)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: 指令通道
+
+    private var channelBlock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("指令通道")
+                    .font(.system(size: 11, weight: .semibold))
+                    .tracking(1.1)
+                    .foregroundColor(UI.dim)
+                Spacer()
+                Text(Logic.modeName(e.chMode))
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.accent)
+            }
+            .padding(.horizontal, 6)
+            .padding(.top, 18)
+            .padding(.bottom, 8)
+
+            Card(padding: 12) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Picker("", selection: Binding(
+                        get: { e.chMode },
+                        set: { e.setChMode($0) }
+                    )) {
+                        Text("智能").tag(Logic.MODE_SMART)
+                        Text("仅蓝牙").tag(Logic.MODE_BLE)
+                        Text("仅网络").tag(Logic.MODE_NET)
+                    }
+                    .pickerStyle(SegmentedPickerStyle())
+
+                    Text(modeHint(e.chMode))
+                        .font(.system(size: 11))
+                        .foregroundColor(UI.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    /// 通道模式的说明。三句话分别回答：为什么这样选、代价是什么。
+    private func modeHint(_ m: Int) -> String {
+        switch m {
+        case Logic.MODE_BLE:
+            return "一条网络指令都不发：最省流量，也不受云端抖动影响。代价是蓝牙连不上时这一笔就放弃，"
+                + "离开判定完全靠「蓝牙断开够久」。"
+        case Logic.MODE_NET:
+            return "指令全走云端，人在车外也能用，但通常要 3~10 秒。蓝牙仍然连着 —— "
+                + "车锁和门位只能从车机状态帧读，断了就没有判定依据。"
+        default:
+            return "蓝牙优先：够得着就本地下发（0.2 秒），够不着自动转网络；手动点击时蓝牙与网络同时发，谁先回算谁。"
+        }
+    }
+
+    // MARK: 更多
+
+    private var moreBlock: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            sectionLabel("更多")
+            Card(padding: 0) {
+                VStack(spacing: 0) {
+                    NavigationLink(destination: ParamSettingsView().environmentObject(e)) {
+                        NavRow(icon: "slider.horizontal.3",
+                               title: "距离与延时", value: "\(Store.shared.thr)dBm")
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    hairline
+                    NavigationLink(destination: StatsSettingsView().environmentObject(e)) {
+                        NavRow(icon: "chart.bar",
+                               title: "开锁表现", value: "罚站率 / 通道")
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    hairline
+                    NavigationLink(destination: LogSettingsView().environmentObject(e)) {
+                        NavRow(icon: "doc.text",
+                               title: "运行日志", value: "\(e.logs.count) 条")
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    hairline
+                    NavigationLink(destination: WashSettingsView().environmentObject(e)) {
+                        NavRow(icon: "drop",
+                               title: "洗车 / 代客模式",
+                               value: e.washText.isEmpty ? "未开启" : "暂停中")
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    hairline
+                    NavigationLink(destination: AccountSettingsView().environmentObject(e)) {
+                        NavRow(icon: "person.crop.circle",
+                               title: "账号与版本", value: e.accountText)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    hairline
+                    Button {
+                        showDiag = true
+                    } label: {
+                        NavRow(icon: "waveform.path.ecg", title: "诊断")
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
+                .padding(.horizontal, 14)
+            }
+        }
+    }
+}
+
+// MARK: - 距离与延时（原 sliderCard）
+
+struct ParamSettingsView: View {
+    @EnvironmentObject var e: AutoEngine
+    @State private var thr: Double = Double(Store.shared.thr)
+    @State private var bleThr: Double = Double(Store.shared.bleLockThr)
+    @State private var geoNear: Double = Store.shared.geoNearM
+    @State private var selfUnlockSec: Double = Double(Store.shared.selfUnlockSec)
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Card {
+                    VStack(alignment: .leading, spacing: 20) {
+                        SectionTitle(text: "开锁门限")
+                        SliderRow(title: "开锁信号门限",
+                                  unit: " dBm",
+                                  value: $thr,
+                                  range: -95 ... -45,
+                                  step: 1,
+                                  hint: "主要判据。连着车机、信号强于此值就算「在车旁」，直接开锁。"
+                                      + "这个值比定位准得多：贴车约 -55~-70，隔一堵墙就掉到 -85 以下。")
+                        SliderRow(title: "蓝牙锁车最远信号",
+                                  unit: " dBm",
+                                  value: $bleThr,
+                                  range: -95 ... -70,
+                                  step: 1,
+                                  hint: "信号弱于此值就算「蓝牙已经没了」，开始计时「离开多久」。"
+                                      + "低于 -90 基本等于穿墙后的残留链路，不能当成人在车边。")
+                    }
+                }
+
+                Card {
+                    VStack(alignment: .leading, spacing: 18) {
+                        SectionTitle(text: "离开与自锁")
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("离开判定：蓝牙断开满 \(Store.shared.awaySeconds) 秒")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(UI.text)
+                            Text("「蓝牙断开」就是人走开的证据，不需要 GPS。断开后立刻连上（下车开后备箱、"
+                                + "在车边接个电话）会重新计时，所以不会刚下车就把车锁了。")
+                                .font(.system(size: 11))
+                                .foregroundColor(UI.dim)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Divider().background(UI.line)
+
+                        // 1.55：站车边反复开关锁的总闸
+                        ToggleRow(title: "车辆自锁后自动开",
+                                  hint: "车自己锁上后，允许在车边自动再开一次（每次到访一次）。"
+                                      + "关掉它，车自锁后就不再自动开，必须拉门或用 App —— "
+                                      + "这是「锁—开—锁—开」反复的物理保险。",
+                                  isOn: Binding(get: { e.selfUnlockOn },
+                                                set: { e.setSelfUnlock($0) }))
+
+                        SliderRow(title: "自锁后等待",
+                                  unit: " 秒",
+                                  value: $selfUnlockSec,
+                                  range: 1 ... 10,
+                                  step: 1,
+                                  hint: "车自己锁上后等这么久，再判断「要不要开」。"
+                                      + "太短容易被车机回锁的瞬间骗到，太长你要在车边干等。"
+                                      + "2 秒是默认值，和状态帧的 3 秒一拍刚好对上。")
+                    }
+                }
+
+                Card {
+                    VStack(alignment: .leading, spacing: 16) {
+                        SectionTitle(text: "旧参数")
+                        SliderRow(title: "靠近门限（不参与开锁）",
+                                  unit: " 米",
+                                  value: $geoNear,
+                                  range: 5 ... 30,
+                                  step: 1,
+                                  hint: "1.28 起定位不再参与开锁判定，这一项留着只是给旧逻辑备用。"
+                                      + "现在开锁只看蓝牙：要么「连上即开」，要么信号到门限。")
+                    }
+                }
+            }
+            .padding(16)
+            .padding(.bottom, 20)
+        }
+        .background(UI.bg.ignoresSafeArea())
+        .navigationTitle("距离与延时")
+        .navigationBarTitleDisplayMode(.inline)
+        .onChange(of: thr) { v in Store.shared.thr = Int(v) }
+        .onChange(of: bleThr) { v in Store.shared.bleLockThr = Int(v) }
+        .onChange(of: selfUnlockSec) { v in e.setSelfUnlockSec(v) }
+        .onChange(of: geoNear) { v in
+            Store.shared.geoNearM = v
+            // 离开门限跟着走，保持「至少 2 倍」，否则死区会被挤没
+            Store.shared.geoFarM = max(v * 2, v + 10)
+        }
+    }
+}
+
+// MARK: - 洗车 / 代客模式（原 washCard）
+
+struct WashSettingsView: View {
+    @EnvironmentObject var e: AutoEngine
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Card {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SectionTitle(text: "洗车 / 代客模式")
+
+                        Text("洗车、代客泊车时车辆会反复移动，自动判定就会不停开锁关锁。"
+                            + "暂停期间只停自动逻辑，手动按钮照常可用；到点自动恢复。")
+                            .font(.system(size: 12))
+                            .foregroundColor(UI.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text(e.washText.isEmpty ? "当前：未开启" : "当前：\(e.washText)")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(e.washText.isEmpty ? UI.dim : UI.ok)
+
+                        HStack(spacing: 10) {
+                            PillButton(title: "暂停 30 分钟",
+                                       icon: "pause.fill",
+                                       color: UI.accent) {
+                                e.setWash(minutes: 30)
+                            }
+                            PillButton(title: "立即恢复",
+                                       icon: "play.fill",
+                                       color: UI.ok) {
+                                e.setWash(minutes: 0)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(UI.bg.ignoresSafeArea())
+        .navigationTitle("洗车 / 代客模式")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 开锁表现（原 statsCard）
+
+struct StatsSettingsView: View {
+    @EnvironmentObject var e: AutoEngine
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Card {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            SectionTitle(text: "开锁表现")
+                            Spacer()
+                            Button("清空") { e.resetStats() }
+                                .font(.system(size: 12))
+                                .foregroundColor(UI.dim)
+                        }
+
+                        Text(e.statsText.isEmpty ? Stats.summary() : e.statsText)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundColor(UI.text)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Text("罚站率 =（超过 3 秒才开 + 没开成）/ 总次数。行业参考：UWB 约 1%，纯蓝牙约 10%。只统计自动开锁。")
+                            .font(.system(size: 11))
+                            .foregroundColor(UI.dim)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(UI.bg.ignoresSafeArea())
+        .navigationTitle("开锁表现")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+// MARK: - 运行日志（原 consoleCard，改为整页）
+
+struct LogSettingsView: View {
+    @EnvironmentObject var e: AutoEngine
+
+    private var lines: [String] {
+        return Array(e.logs.suffix(200))
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 3) {
+                        ForEach(lines.indices, id: \.self) { i in
+                            Text(lines[i])
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundColor(logColor(lines[i]))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                        Color.clear.frame(height: 1).id("logBottom")
+                    }
+                    .padding(16)
+                }
+                .onChange(of: e.logs.count) { _ in
+                    proxy.scrollTo("logBottom", anchor: .bottom)
+                }
+            }
+            HStack {
+                Text("显示最近 \(lines.count) 条 · 共 \(e.logs.count) 条")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                Spacer()
+                Button("清空日志") {
+                    e.clearLog()
+                }
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(UI.bad)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+            .background(UI.card)
+        }
+        .background(UI.bg.ignoresSafeArea())
+        .navigationTitle("运行日志")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private func logColor(_ s: String) -> Color {
+        if s.contains("✗") { return UI.bad }
+        if s.contains("✓") { return UI.ok }
+        if s.contains("◇") || s.contains("▶") { return UI.accent }
+        if s.contains("⚠︎") { return UI.warn }
+        return UI.text.opacity(0.82)
+    }
+}
+
+// MARK: - 账号与版本（原 accountCard + 高德 key 隐藏入口）
+
+struct AccountSettingsView: View {
+    @EnvironmentObject var e: AutoEngine
+    @State private var showLogout = false
+    @State private var showAmapKey = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                Card {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SectionTitle(text: "账号")
+
+                        HStack(alignment: .center) {
+                            Text(e.accountText.isEmpty ? "未登录" : e.accountText)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundColor(UI.text)
+                            Spacer()
+                            Button {
+                                showLogout = true
+                            } label: {
+                                Text("退出登录")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundColor(UI.bad)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .stroke(UI.bad.opacity(0.45), lineWidth: 1)
+                                    )
+                            }
+                        }
+
+                        Text("换账号请先退出登录。已记住的车机会保留，不用重新配对。")
+                            .font(.system(size: 11))
+                            .foregroundColor(UI.dim)
+                    }
+                }
+
+                Card {
+                    VStack(alignment: .leading, spacing: 12) {
+                        SectionTitle(text: "关于")
+
+                        Text(MainView.versionText)
+                            .font(.system(size: 11))
+                            .foregroundColor(UI.dim.opacity(0.8))
+                            // 1.33：隐藏入口。长按 1.2 秒展开 / 收起「高德 Key」。
+                            // 平时不显示，避免设置页被一串 32 位字符占着。
+                            .onLongPressGesture(minimumDuration: 1.2) {
+                                withAnimation { showAmapKey.toggle() }
+                                if !showAmapKey { UIApplication.shared.sendAction(
+                                    #selector(UIResponder.resignFirstResponder),
+                                    to: nil, from: nil, for: nil) }
+                            }
+                            .contentShape(Rectangle())
+
+                        if showAmapKey {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Text("高德 Key")
+                                        .font(.system(size: 14, weight: .medium))
+                                        .foregroundColor(UI.text)
+                                    Spacer(minLength: 8)
+                                    Text(Store.shared.amapKeyIsBuiltin ? "内置" : "已自定义")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(Store.shared.amapKeyIsBuiltin ? UI.dim : UI.ok)
+                                }
+                                TextField("留空使用内置 key", text: Binding(
+                                    get: { Store.shared.str(StoreKey.amapKey) },
+                                    set: {
+                                        Store.shared.put(StoreKey.amapKey, $0)
+                                        e.resetPlaceCache()
+                                    }))
+                                    .font(.system(size: 12))
+                                    .multilineTextAlignment(.trailing)
+                                    .foregroundColor(UI.dim)
+                                    // iOS 14 兼容：不能用 textInputAutocapitalization（15+）
+                                    .autocapitalization(.none)
+                                    .disableAutocorrection(true)
+                                Text("只用于「经纬度 → 地名」，不上传任何车辆信息。清空这一栏就恢复内置 key。")
+                                    .font(.system(size: 11))
+                                    .foregroundColor(UI.dim)
+                                    .fixedSize(horizontal: false, vertical: true)
+
+                                Divider().background(UI.line).padding(.vertical, 2)
+
+                                // 1.36：万一某台车机给的本来就不是 WGS-84，校正后反而偏，
+                                // 这里能立刻关掉，不用等新版。默认开。
+                                ToggleRow(title: "坐标校正",
+                                          hint: "车机给的是 GPS 原始坐标，地图要火星坐标。正常情况保持开启。",
+                                          isOn: Binding(
+                                            get: { Store.shared.flag(StoreKey.coordFix, true) },
+                                            set: {
+                                                Store.shared.putFlag(StoreKey.coordFix, $0)
+                                                e.resetPlaceCache()
+                                                e.log($0 ? "▶ 坐标校正：开（WGS-84 → GCJ-02）"
+                                                         : "· 坐标校正：关（按原样显示）")
+                                            }))
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(16)
+        }
+        .background(UI.bg.ignoresSafeArea())
+        .navigationTitle("账号与版本")
+        .navigationBarTitleDisplayMode(.inline)
+        .actionSheet(isPresented: $showLogout) {
+            ActionSheet(
+                title: Text("退出登录"),
+                message: Text("当前账号 \(e.accountText)\n\n"
+                    + "退出后会关闭自动模式、断开蓝牙并清除登录信息，下次使用要重新输入密码。"),
+                buttons: [
+                    .destructive(Text("退出登录")) { e.logout() },
+                    .cancel(Text("取消"))
+                ]
+            )
         }
     }
 }
@@ -12331,12 +13078,14 @@ struct SXKCApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     @StateObject private var engine = AutoEngine.shared
     @Environment(\.scenePhase) private var phase
+    /// 1.59：日夜皮肤。跟随系统 / 日间 / 夜间，改了立刻生效（@AppStorage 驱动整个 WindowGroup）。
+    @AppStorage(StoreKey.theme) private var themeMode = ThemeMode.system.rawValue
 
     var body: some Scene {
         WindowGroup {
             RootView()
                 .environmentObject(engine)
-                .preferredColorScheme(.dark)
+                .preferredColorScheme((ThemeMode(rawValue: themeMode) ?? .system).scheme)
                 .onOpenURL { url in
                     // 小组件上的「开锁 / 锁车」按钮走这里。
                     //
@@ -12400,6 +13149,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
 
 struct RootView: View {
     @EnvironmentObject var e: AutoEngine
+    /// 1.59：这里再挂一次主题，确保任何子页面 / sheet 关闭后主界面立刻换肤
+    @AppStorage(StoreKey.theme) private var themeMode = ThemeMode.system.rawValue
 
     var body: some View {
         Group {
@@ -12410,5 +13161,6 @@ struct RootView: View {
             }
         }
         .background(UI.bg.ignoresSafeArea())
+        .preferredColorScheme((ThemeMode(rawValue: themeMode) ?? .system).scheme)
     }
 }
