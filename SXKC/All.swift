@@ -4637,7 +4637,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1125a"
+    static let buildTag = "b1126a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -5398,7 +5398,6 @@ final class AutoEngine: NSObject, ObservableObject {
         g.busy = ble.busy || acting
         g.visited = st.visited
         g.unlockedThisVisit = st.unlockedThisVisit
-        g.flipUnlockUsed = st.flipUnlockUsed
         g.lastUnlockAt = lastUnlockAt
         g.lastLockAt = lastLockAt
 
@@ -6360,7 +6359,9 @@ final class AutoEngine: NSObject, ObservableObject {
             // 1.54 之前两者都置 true，结果是：下车买点东西（离开不足 30 秒就回来），
             // 车辆自动上锁后回来，`unlockedThisVisit` 还被 30 秒的 awayLong 卡着，
             // 连上即开被挡、门限路径也被挡，站在车边永远不开 —— 罚站。
-            if isAutoLock {
+            // 注意：这里是竞速路径，自动/手动看函数参数 auto（不是 markDone 里的
+            // wasAutoLock —— 那是单通道路径的写法）。
+            if auto {
                 st.unlockedThisVisit = false
                 st.flipUnlockUsed = false
                 geoSt.unlockedThisVisit = false
