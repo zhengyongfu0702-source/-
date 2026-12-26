@@ -4685,7 +4685,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1130a"
+    static let buildTag = "b1131a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -8384,6 +8384,27 @@ enum ThemeMode: String, CaseIterable, Identifiable {
     }
 }
 
+/// 1.66：所有页面与弹层都套同一个皮肤。
+///
+/// `fullScreenCover` / `sheet` 都是新的呈现，不会自动继承上一层挂的
+/// `.preferredColorScheme`；系统控件（Picker、Toggle、Alert、ActionSheet）与状态栏
+/// 的亮暗由各自所在呈现的配色决定，所以每个被呈现页面的根视图都要再挂一次。
+/// 同时 Info.plist 里已去掉写死的 `UIUserInterfaceStyle: Dark` 与白色状态栏，
+/// 「跟随系统」才会真正跟随手机设置。
+struct AppThemeModifier: ViewModifier {
+    @AppStorage(StoreKey.theme) private var themeMode = ThemeMode.system.rawValue
+
+    func body(content: Content) -> some View {
+        content.preferredColorScheme((ThemeMode(rawValue: themeMode) ?? .system).scheme)
+    }
+}
+
+extension View {
+    func appTheme() -> some View {
+        return modifier(AppThemeModifier())
+    }
+}
+
 /// 极简底色与墨色文字。夜间为近黑底，日间为中性浅灰底。
 enum UI {
     private static func dyn(_ light: UIColor, _ dark: UIColor) -> Color {
@@ -9848,7 +9869,7 @@ struct SettingsView: View {
                 }
             }
             .sheet(isPresented: $showDiag) {
-                DiagView().environmentObject(e)
+                DiagView().environmentObject(e).appTheme()
             }
         }
         .navigationViewStyle(.stack)
@@ -11410,6 +11431,7 @@ struct MapPage: View {
             }
         }
         .background(UI.bg)
+        .appTheme()
         .sheet(item: $sheet) { _ in
             naviSheet
         }
@@ -11835,6 +11857,7 @@ struct MapPage: View {
         }
         .padding(18)
         .background(UI.bg.ignoresSafeArea())
+        .appTheme()
     }
 
     private func naviRow(_ icon: String, _ title: String, _ sub: String,
