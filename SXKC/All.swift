@@ -2288,6 +2288,15 @@ enum StoreKey {
     static let llbSlots = "llb_slots"
     /// 当前正在用的槽位 id（0 = 没有对应槽位，手动登录的）
     static let llbActiveSlot = "llb_active_slot"
+
+    // MARK: 2.11 车辆信息本地缓存（冷启动先显示旧数据，避免「读取中」闪烁）
+
+    /// 车辆信息卡（LLBStatus）的 JSON 缓存
+    static let llbStatusCache = "llb_status_cache"
+    /// 预约充电（LLBReserve）的 JSON 缓存
+    static let llbReserveCache = "llb_reserve_cache"
+    /// 缓存写入时刻（秒级时间戳），用来显示「上次数据 · 已缓存 xx」
+    static let llbCacheAt = "llb_cache_at"
 }
 
 /// 1.96：菱菱邦账号槽（账号一 / 二 / 三 / 四）
@@ -2684,6 +2693,51 @@ final class Store {
     var llbActiveSlot: Int {
         get { return num(StoreKey.llbActiveSlot, 0) }
         set { putNum(StoreKey.llbActiveSlot, newValue) }
+    }
+
+    // MARK: - 2.11 车辆信息本地缓存
+
+    /// 读车辆信息缓存（JSON → LLBStatus），失败返回 nil
+    func loadLLBStatus() -> LLBStatus? {
+        guard let s = d.string(forKey: StoreKey.llbStatusCache),
+              let data = s.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(LLBStatus.self, from: data)
+    }
+
+    /// 写车辆信息缓存
+    func saveLLBStatus(_ st: LLBStatus) {
+        if let data = try? JSONEncoder().encode(st),
+           let s = String(data: data, encoding: .utf8) {
+            d.set(s, forKey: StoreKey.llbStatusCache)
+            d.set(Double(Date().timeIntervalSince1970), forKey: StoreKey.llbCacheAt)
+        }
+    }
+
+    /// 读预约充电缓存
+    func loadLLBReserve() -> LLBReserve? {
+        guard let s = d.string(forKey: StoreKey.llbReserveCache),
+              let data = s.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(LLBReserve.self, from: data)
+    }
+
+    /// 写预约充电缓存
+    func saveLLBReserve(_ rv: LLBReserve) {
+        if let data = try? JSONEncoder().encode(rv),
+           let s = String(data: data, encoding: .utf8) {
+            d.set(s, forKey: StoreKey.llbReserveCache)
+        }
+    }
+
+    /// 缓存写入时刻（秒级时间戳，0 = 没有缓存）
+    var llbCacheAt: Int64 {
+        get { return lng(StoreKey.llbCacheAt, 0) }
+    }
+
+    /// 清空车辆信息缓存（换账号 / 退出登录时调）
+    func clearLLBCache() {
+        d.removeObject(forKey: StoreKey.llbStatusCache)
+        d.removeObject(forKey: StoreKey.llbReserveCache)
+        d.removeObject(forKey: StoreKey.llbCacheAt)
     }
 }
 
@@ -4367,7 +4421,7 @@ enum LLBError: LocalizedError {
 /// - 插枪 / 充电：`charging`（0/1）、`vecChrgingSts`、`wireConnect`（这台车恒为空串）；
 ///   `statusName` 这台车熄火 / 上电 / 行驶中都返回「补电中」，实测不可信 ——
 ///   1.93 起不解析不显示；`yesterMileage` 恒为 '0'，昨日里程走 `/car/yesterday/mileage`。
-struct LLBStatus {
+struct LLBStatus: Codable {
     var batteryHealth = ""
     var remainingEnergy = ""
     var batteryTemp = ""
@@ -4470,7 +4524,7 @@ struct LLBStatus {
 /// 预约充电（每日循环时段）。`charge/query` 的 `data` 字段：
 /// `startHour / startMinute / endHour / endMinute / chargeLimit / chargeModel /
 /// chargeRequest / collectTime`（未预约时服务端**不返回 data**）。
-struct LLBReserve {
+struct LLBReserve: Codable {
     var startHour = ""
     var startMinute = ""
     var endHour = ""
@@ -5000,6 +5054,18 @@ final class LLBStore: ObservableObject {
 
     init() {
         token = Store.shared.llbToken
+        // 2.11：冷启动先读上次缓存，立即显示旧数据，避免「正在读取车辆信息…」闪烁。
+        // 之后由 onAppear / 前台轮询静默刷新，数据到位后覆盖缓存。
+        if !token.isEmpty {
+            if let c = Store.shared.loadLLBStatus() {
+                status = c
+                lastFetch = Date(timeIntervalSince1970: TimeInterval(Store.shared.llbCacheAt))
+                // 让用户知道当前是缓存：底部提示「上次数据 · 已缓存」，静默刷新成功后会被「✓ 已更新」覆盖
+                let t = LLBStore.shortClock(c.collectTime)
+                note = "上次数据 · 已缓存（采集 " + t + "）"
+            }
+            reserve = Store.shared.loadLLBReserve()
+        }
     }
 
     var configured: Bool {
@@ -5032,6 +5098,8 @@ final class LLBStore: ObservableObject {
             // 1.93：Token 清空时连同续期凭证一起清
             Store.shared.llbRefreshToken = ""
             Store.shared.llbTokenExpiresAt = 0
+            // 2.11：清空车辆信息缓存，换账号不留旧数据
+            Store.shared.clearLLBCache()
         }
     }
 
@@ -5170,6 +5238,8 @@ final class LLBStore: ObservableObject {
         Store.shared.llbEcoLastKwh = ""
         Store.shared.llbLastCharging = ""
         Store.shared.llbChargeMilestone = 0
+        // 2.11：换账号时清掉旧账号的车辆信息缓存
+        Store.shared.clearLLBCache()
     }
 
     /// 138****1234（只露前 3 后 4）
@@ -5338,6 +5408,9 @@ final class LLBStore: ObservableObject {
         status = st
         lastFetch = Date()
         loading = false
+        // 2.11：刷新成功后写本地缓存，下次冷启动直接显示，不再闪「读取中」
+        Store.shared.saveLLBStatus(st)
+        if let rv = rv { Store.shared.saveLLBReserve(rv) }
         // 1.93：刷新结论对齐真实采集时间（车机约 10 秒一帧，偶发 20 秒同帧）
         var finalNote = note
         if note == "✓ 已更新" {
@@ -6602,7 +6675,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2101a"
+    static let buildTag = "b2111a"
 
     let ble = BleCentral()
     let api = CarAPI()
