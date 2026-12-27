@@ -6602,7 +6602,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2031a"
+    static let buildTag = "b2041a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -10901,13 +10901,13 @@ struct BigButton: View {
             }
             .foregroundColor(fg)
             .frame(maxWidth: .infinity)
-            .frame(height: 58)
+            .frame(height: 50)
             .background(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(bg)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .stroke(kind == .neutral ? UI.line : Color.clear, lineWidth: 1)
             )
             .opacity(enabled ? 1 : 0.4)
@@ -11493,18 +11493,18 @@ struct MainView: View {
         if liveSpeed > 0 {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(String(liveSpeed))
-                    .font(.system(size: 38, weight: .bold))
+                    .font(.system(size: 30, weight: .bold))
                     .tracking(-0.6)
                     .foregroundColor(UI.text)
                 Text("km/h")
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundColor(UI.dim)
             }
             .lineLimit(1)
             .minimumScaleFactor(0.7)
             .accessibilityLabel("车速 \(liveSpeed) km/h")
         } else if !voltValue.isEmpty || !tempValue.isEmpty {
-            HStack(alignment: .top, spacing: 16) {
+            HStack(alignment: .top, spacing: 14) {
                 if !voltValue.isEmpty { heroStat(voltValue, "V", "电压") }
                 if !tempValue.isEmpty { heroStat(tempValue, "°C", "温度") }
             }
@@ -11662,6 +11662,7 @@ struct MainView: View {
     }
 
     /// 状态大字下面的一行：车名 · 车况 · 门位（1.93：A 没数据时用 B 云端兜底）
+    /// 2.04：追加「插枪 / 充电」状态，插枪状态不再需要点进车辆信息卡才看得到
     private var subLine: String {
         let name = e.devName.isEmpty ? "未绑定车辆" : e.devName
         let veh: String
@@ -11681,6 +11682,13 @@ struct MainView: View {
             door = "车门 —"
         }
         var line = "\(name) · \(veh) · \(door)"
+        // 2.04：插枪 / 充电状态常显（B 账号有车况时）
+        if let st = llb.status {
+            let plug = st.plugText
+            if !plug.isEmpty && plug != "—" {
+                line += " · " + plug
+            }
+        }
         if usingCloudLock { line += " · 云端锁态" }
         return line
     }
@@ -11786,21 +11794,21 @@ struct MainView: View {
             HStack(alignment: .center, spacing: 11) {
                 Circle()
                     .fill(armedColor)
-                    .frame(width: 9, height: 9)
+                    .frame(width: 8, height: 8)
                     .padding(.leading, 1)
                 Text(armedText)
-                    .font(.system(size: 38, weight: .bold))
+                    .font(.system(size: 30, weight: .bold))
                     .tracking(-0.6)
                     .foregroundColor(UI.text)
                 Spacer(minLength: 6)
                 heroReadout
             }
-            .padding(.top, 9)
+            .padding(.top, 6)
 
             Text(subLine)
-                .font(.system(size: 13))
+                .font(.system(size: 12))
                 .foregroundColor(UI.dim)
-                .padding(.top, 8)
+                .padding(.top, 5)
 
             if let c = carCoord {
                 miniMapBlock(c)
@@ -11860,7 +11868,7 @@ struct MainView: View {
         return Button(action: { toggleMap() }) {
             ZStack(alignment: .bottom) {
                 MiniMapView(lat: c.lat, lng: c.lng, title: name)
-                    .frame(height: 150)
+                    .frame(height: 120)
                     .frame(maxWidth: .infinity)
 
                 HStack(spacing: 6) {
@@ -11920,21 +11928,21 @@ struct MainView: View {
             Rectangle().fill(UI.line).frame(height: 1)
         }
         .padding(.horizontal, 20)
-        .padding(.top, 19)
+        .padding(.top, 12)
     }
 
     private var metricDivider: some View {
         Rectangle()
             .fill(UI.line)
             .frame(width: 1)
-            .padding(.vertical, 15)
+            .padding(.vertical, 10)
             .padding(.leading, 14)
     }
 
     private func metricCell(value: String, label: String, dot: Color?, isFirst: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             Text(value)
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundColor(UI.text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
@@ -11943,7 +11951,7 @@ struct MainView: View {
                     Circle().fill(d).frame(width: 5, height: 5)
                 }
                 Text(label)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundColor(UI.dim)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
@@ -11951,7 +11959,7 @@ struct MainView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.leading, isFirst ? 0 : 14)
-        .padding(.vertical, 14)
+        .padding(.vertical, 10)
     }
 
     // MARK: 主操作
@@ -11974,7 +11982,7 @@ struct MainView: View {
             }
         }
         .padding(.horizontal, 20)
-        .padding(.top, 18)
+        .padding(.top, 12)
     }
 
     // MARK: 次要操作（灰色图标条）
@@ -12007,7 +12015,7 @@ struct MainView: View {
             }
         }
         .padding(.horizontal, 10)
-        .padding(.top, 6)
+        .padding(.top, 2)
         .alert(isPresented: $showEngine) {
             Alert(
                 title: Text(engineStart ? "远程启动车辆？" : "远程熄火？"),
@@ -12055,10 +12063,10 @@ struct MainView: View {
         VStack(spacing: 0) {
             Rectangle().fill(UI.line).frame(height: 1)
             VehicleInfoCard(onOpen: { showLLB = true })
-                .padding(.vertical, 14)
+                .padding(.vertical, 10)
         }
         .padding(.horizontal, 20)
-        .padding(.top, 4)
+        .padding(.top, 2)
         .sheet(isPresented: $showLLB) {
             VehicleInfoSheet()
         }
@@ -12093,7 +12101,7 @@ struct MainView: View {
                 .labelsHidden()
                 .toggleStyle(SwitchToggleStyle(tint: UI.accent))
             }
-            .padding(.vertical, 15)
+            .padding(.vertical, 11)
 
             Rectangle().fill(UI.line).frame(height: 1)
 
@@ -12110,13 +12118,13 @@ struct MainView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(UI.dim.opacity(0.55))
                 }
-                .padding(.vertical, 15)
+                .padding(.vertical, 11)
                 .contentShape(Rectangle())
             }
             .buttonStyle(PlainButtonStyle())
         }
         .padding(.horizontal, 20)
-        .padding(.top, 6)
+        .padding(.top, 4)
     }
 
     // MARK: 刷新与页脚
@@ -12130,13 +12138,13 @@ struct MainView: View {
                 .font(.system(size: 14, weight: .medium))
                 .foregroundColor(e.refreshing ? UI.dim : UI.accent)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 18)
+                .padding(.vertical, 12)
                 .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
         .disabled(e.refreshing)
         .padding(.horizontal, 20)
-        .padding(.top, 4)
+        .padding(.top, 2)
     }
 
     private var footer: some View {
@@ -13357,13 +13365,13 @@ struct LLBStatCell: View {
                 .minimumScaleFactor(0.75)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(valueText)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(UI.text)
                     .lineLimit(1)
                     .minimumScaleFactor(0.65)
                 if !unitText.isEmpty {
                     Text(unitText)
-                        .font(.system(size: 11, weight: .medium))
+                        .font(.system(size: 10, weight: .medium))
                         .foregroundColor(UI.dim)
                 }
             }
@@ -13405,6 +13413,8 @@ struct LLBExtraCell: View {
     let item: LLBExtraItem
     let st: LLBStatus
     let trip: String
+    /// 2.04：订阅 A 账号锁态，保证锁车 / 解锁后「车锁状态」格跟着顶部大字一起变
+    @ObservedObject private var engine = AutoEngine.shared
 
     /// 68180 → 68,180；非数字原样；空 → —
     static func grouped(_ s: String) -> String {
@@ -13438,7 +13448,18 @@ struct LLBExtraCell: View {
             if a.isEmpty { return "—" }
             return a == "0" ? "门已关" : "门未关"
         case 4:
-            // 1.93：车锁 doorLockStatus（1 已锁 / 0 未锁）—— 实测可靠
+            // 2.04：车锁状态与顶部大字统一口径 —— 优先用 A 账号（蓝牙 / 远程）的锁态，
+            // 它与顶部「已锁车 / 未锁车」是同一个来源；A 拿不到（没连蓝牙、没登录）时
+            // 才退回 B 账号云端的 doorLockStatus 兜底，并标「云端」。
+            // 之前这里只读 B 云端，和顶部 A 锁态是两个来源、刷新节奏不同步，
+            // 会出现「明明锁了车，这里还显示未锁车」的矛盾。
+            let e = engine
+            if e.driveRunning {
+                return e.driveUnlocked ? "未锁车" : "已锁车"
+            }
+            if e.armedKnown {
+                return e.armed ? "已锁车" : "未锁车"
+            }
             let a = LLBExtraCell.trimmed(st.doorLock)
             if a.isEmpty { return "—" }
             return a == "1" ? "已锁车" : "未锁车"
@@ -13497,7 +13518,7 @@ struct LLBExtraCell: View {
                 .minimumScaleFactor(0.7)
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(valueText)
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 14.5, weight: .semibold))
                     .foregroundColor(valueColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
@@ -13642,9 +13663,9 @@ struct VehicleInfoCard: View {
             }
 
             if llb.configured, let st = llb.status {
-                LLBGrid9(st: st, spacing: 14, colSpacing: 10)
+                LLBGrid9(st: st, spacing: 10, colSpacing: 8)
                 Rectangle().fill(UI.line).frame(height: 1)
-                LLBGrid8(st: st, trip: llb.yesterdayTrip, spacing: 14, colSpacing: 10)
+                LLBGrid8(st: st, trip: llb.yesterdayTrip, spacing: 10, colSpacing: 8)
                 Rectangle().fill(UI.line).frame(height: 1)
                 HStack(spacing: 6) {
                     Text("预约充电")
