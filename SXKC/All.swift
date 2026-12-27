@@ -11481,10 +11481,6 @@ struct MainView: View {
         }
     }
 
-    /// 状态大字右侧的读数（1.64）：行驶时显示车速；停车时显示电压 / 温度。
-    /// 1.73：行驶车速放大到与「已锁车」同级（38pt），一眼就能看到；停车时电压/温度保持小号。
-    /// 云端还没数据时什么都不占位，保持原来的留白。
-    @ViewBuilder
     /// 2.08：三类提醒（开锁锁车结果 / 自动模式警告 / 刷新与启动熄火结果）
     /// 合并成「已锁车」大字正下方一行。优先级：⚠ 警告 > 操作结果 > 刷新结论。
     private var heroNote: (text: String, color: Color)? {
@@ -11504,6 +11500,10 @@ struct MainView: View {
         return nil
     }
 
+    /// 状态大字右侧的读数（1.64）：行驶时显示车速；停车时显示电压 / 温度。
+    /// 1.73：行驶车速放大到与「已锁车」同级（38pt），一眼就能看到；停车时电压/温度保持小号。
+    /// 云端还没数据时什么都不占位，保持原来的留白。
+    @ViewBuilder
     private var heroReadout: some View {
         if liveSpeed > 0 {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
