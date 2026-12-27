@@ -6602,7 +6602,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2061a"
+    static let buildTag = "b2081a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -11381,17 +11381,6 @@ struct MainView: View {
 
     /// B 账号 `doorLockStatus`（实测随落锁/解锁实时变化）
     private var cloudLock: Bool? { return llb.status?.lockedState }
-    private var cloudDoorKnown: Bool {
-        guard let st = llb.status else { return false }
-        return !st.doorOpen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
-    private var cloudDoorOpen: Bool {
-        let a = (llb.status?.doorOpen ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return !a.isEmpty && a != "0"
-    }
-    private var usingCloudLock: Bool {
-        return !e.driveRunning && !e.armedKnown && cloudLock != nil
-    }
 
     /// 1.71：启动 / 行驶中车机清掉设防位不代表没锁（行车自动落锁）→ 已锁车
     /// 1.72：行驶中被手动解锁过（driveUnlocked）→ 如实显示未锁车
@@ -11434,11 +11423,15 @@ struct MainView: View {
         e.log("▶ 打开地图页")
     }
 
-    private var distShort: String {
-        let t = e.distText
-        if t.isEmpty { return "--" }
-        if let r = t.range(of: "（") { return String(t[..<r.lowerBound]) }
-        return t
+    /// 车辆状态指示点：已启动 / 行驶中 / ACC 通电给绿点，熄火或未知不点。
+    /// （1.76：这台是电车，没有发动机；「已启动」= READY 位）
+    private var vehStateDot: Color? {
+        switch e.vehStateText {
+        case "已启动", "行驶中", "ACC 通电":
+            return UI.ok
+        default:
+            return nil
+        }
     }
 
     // MARK: 1.64 车况读数（电压 / 温度 / 车速）与方向 / 车机信号
@@ -11664,38 +11657,6 @@ struct MainView: View {
         }
     }
 
-    /// 状态大字下面的一行：车名 · 车况 · 门位（1.93：A 没数据时用 B 云端兜底）
-    /// 2.04：追加「插枪 / 充电」状态，插枪状态不再需要点进车辆信息卡才看得到
-    private var subLine: String {
-        let name = e.devName.isEmpty ? "未绑定车辆" : e.devName
-        let veh: String
-        if e.vehStateShown {
-            veh = e.vehStateText
-        } else if let st = llb.status {
-            veh = st.powerText
-        } else {
-            veh = "车况未知"
-        }
-        let door: String
-        if e.doorShown {
-            door = e.doorAlert ? "车门开着" : "车门全关"
-        } else if cloudDoorKnown {
-            door = cloudDoorOpen ? "车门开着" : "车门全关"
-        } else {
-            door = "车门 —"
-        }
-        var line = "\(name) · \(veh) · \(door)"
-        // 2.04：插枪 / 充电状态常显（B 账号有车况时）
-        if let st = llb.status {
-            let plug = st.plugText
-            if !plug.isEmpty && plug != "—" {
-                line += " · " + plug
-            }
-        }
-        if usingCloudLock { line += " · 云端锁态" }
-        return line
-    }
-
     var body: some View {
         NavigationView {
             ScrollView {
@@ -11806,11 +11767,6 @@ struct MainView: View {
                 heroReadout
             }
             .padding(.top, 6)
-
-            Text(subLine)
-                .font(.system(size: 12))
-                .foregroundColor(UI.dim)
-                .padding(.top, 5)
 
             if let c = carCoord {
                 miniMapBlock(c)
@@ -11923,9 +11879,12 @@ struct MainView: View {
                            label: "信号 · 门限 \(Int(Store.shared.thr))",
                            dot: nil)
                 metricDivider
-                metricCell(value: distShort,
-                           label: "与车的距离",
-                           dot: nil)
+                // 2.06：第三格由「与车的距离」改为「车辆状态」（熄火 / 启动）。
+                // 原距离功能依赖手机 GPS + 车机回传经纬度，手机定位这条链当前未接通，
+                // 永远停在「车机没有回传定位」，没有信息量，故换成车机电源状态。
+                metricCell(value: e.vehStateText,
+                           label: "车辆状态",
+                           dot: vehStateDot)
             }
             Rectangle().fill(UI.line).frame(height: 1)
         }
