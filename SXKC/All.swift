@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2131a"
+    static let buildTag = "b2150a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -10683,6 +10683,12 @@ extension AutoEngine: BleCentralDelegate {
     }
 
     /// 1.68：10 秒连接超时。连续超时按 30 / 60 / 120 / 240 秒冷却，避免人在远处反复空等。
+    /// 2.14：车不在附近时，连续超时 3 次（约 3 分钟都连不上）就自动关闭自动模式，
+    /// 不再后台无限重连。否则人车分离时 App 在后台反复做连接、被系统判为占资源直接回收，
+    /// 表现成「打开就退出」。手动点开锁 / 锁车不受影响。
+    /// 2.15：休眠前先看「最后已知电源状态」。车还上电（已启动/行驶中/ACC 通电）说明
+    /// 只是人暂时走开、车就在附近 —— 这时**绝不关自动模式**，只进长冷却，回来一连上就自动解锁；
+    /// 只有确认车已熄火（下电）才允许休眠，避免「下车办事几分钟、回来没法自动解锁」。
     func bleConnectTimedOut(_ b: BleCentral) {
         let now = CarAPI.nowMs()
         connectTimeoutStreak += 1
@@ -10695,6 +10701,28 @@ extension AutoEngine: BleCentralDelegate {
         }
         connectCoolUntil = now + cool
         log("· 连续第 \(connectTimeoutStreak) 次连接超时 → 自动重连冷却 \(cool / 1000) 秒（手动操作不受限）")
+        // 只在非手动操作（!ble.busy）时判，手动点开锁/锁车不会被打断。
+        guard running && !ble.busy && connectTimeoutStreak >= 3 else { return }
+        // 2.15：车还上电 → 只是人走开，不关机，让后台继续保持可重连。
+        if lastKnownPowered {
+            log("· 连续 \(connectTimeoutStreak) 次超时，但车仍处于「\(vehStateText)」上电状态 → 判定人暂时走开，保持自动模式，仅长冷却")
+            // 上电状态把冷却拉到最长一档，避免后台反复空连；但自动模式开关不动。
+            connectCoolUntil = now + 600_000
+            return
+        }
+        // 车已熄火（下电）→ 才允许休眠，停止后台无限重连。
+        log("· 车机长时间连不上且已下电（连续 \(connectTimeoutStreak) 次超时）→ 自动模式休眠，回到车边再手动开启")
+        stop()
+    }
+
+    /// 2.15：最后一次已知的电源状态是不是「上电」。上电 = 已启动 / 行驶中 / ACC 通电，
+    /// 熄火（下电）或从未拿到过状态（vehStateText == "—"）都不算。
+    private var lastKnownPowered: Bool {
+        guard vehStateShown else { return false }
+        switch vehStateText {
+        case "已启动", "行驶中", "ACC 通电": return true
+        default: return false
+        }
     }
 
     func bleDone(_ b: BleCentral, ok: Bool, msg: String) {
