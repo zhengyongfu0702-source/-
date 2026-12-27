@@ -4217,8 +4217,8 @@ enum LLBError: LocalizedError {
 /// - 小电瓶电压 12.38V → `lowBatVol`（直接是伏，不是十倍）
 /// - 当前电压 10.9V → `voltage`
 /// - 当前电流 0A → `current`
-/// - 插枪 / 充电：`charging`（0/1）、`vecChrgingSts`、`wireConnect`（这台车恒为空串）、
-///   `statusName`（"补电中" 等）
+/// - 插枪 / 充电：`charging`（0/1）、`vecChrgingSts`、`wireConnect`（这台车恒为空串）；
+///   `statusName` 这台车熄火 / 上电未充时都返回「补电中」，**不可信**，只保留原值不显示
 struct LLBStatus {
     var batteryHealth = ""
     var remainingEnergy = ""
@@ -4243,12 +4243,34 @@ struct LLBStatus {
     var mileage = ""      // 总里程（mileage，米/整数公里）
     var doorOpen = ""     // doorOpenStatus：0 全关 / 非 0 有门开着
     var windowOpen = ""   // windowStatus：0 全关 / 非 0 有窗开着
-    var accPos = ""       // accActPos：0 未上电
+    var accPos = ""       // accActPos：0 未上电（这台车远程上电后仍可能为 0，仅作参考）
 
     /// 充电中：`charging == "1"` 或 `vecChrgingSts == "1"`
     var isCharging: Bool {
         return charging == "1" || vecSts == "1"
     }
+
+    /// 1.89：是否已上电（高压接触器吸合 / 车辆已启动）。
+    ///
+    /// 2026-12-27 14:29 实测：远程启动后 `accActPos` 仍返回 `"0"`（所以只看它会误报「未上电」），
+    /// 但同一时刻 `voltage` 从熄火时的 10.9V 变成 299.0V、`current` 从 0 变成 4.9A、
+    /// `lowBatVol` 从 12.38V 升到 14.3V（DC-DC 工作）。因此综合判断：
+    /// 1. `accActPos` 非 "0"（ACC/ON 档位）；
+    /// 2. 任一充电标志为 1（充电必然上电）；
+    /// 3. 动力电池电压 ≥ 100V（高压接触器吸合，五菱之光 EV 正常约 300V）或电流 ≥ 1A。
+    ///
+    /// 注：`statusName`（接口原样返回「补电中」）在熄火时也是「补电中」，不可信，界面不再显示。
+    var isPowered: Bool {
+        let a = accPos.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !a.isEmpty, let v = Double(a), v > 0 { return true }
+        if isCharging || rechargeStatus == "1" { return true }
+        let v = Double(voltage.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let i = Double(current.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        return v >= 100 || i >= 1
+    }
+
+    /// 上电状态文案（已上电 / 未上电）
+    var powerText: String { return isPowered ? "已上电" : "未上电" }
 
     /// 插枪状态：1 已插枪 / 0 未插枪 / nil 无法判断。
     ///
@@ -4836,6 +4858,9 @@ final class LLBStore: ObservableObject {
                 self.loading = false
                 self.note = "✗ " + err.localizedDescription
             case .success(let st):
+                // 1.88：车况一到就先写共享区刷小组件，不再等「昨日里程 / 预约」两个接口
+                // 都回来（那两个慢或超时时，小组件会一直空着）。
+                self.pushWidget(st)
                 if !st.vin.isEmpty { Store.shared.llbVin = st.vin }
                 let v = st.vin.isEmpty ? Store.shared.llbVin : st.vin
                 if v.isEmpty {
@@ -4894,9 +4919,22 @@ final class LLBStore: ObservableObject {
         info.soc = st.soc
         info.range = st.range
         info.updatedAt = Date().timeIntervalSince1970
-        SharedKit.saveLLB(info)
-        WidgetCenter.shared.reloadAllTimelines()
+        let ok = SharedKit.saveLLB(info)
+        // 1.88：写共享区发生在 URLSession 回调（后台线程）。以前直接 reload，
+        // 小组件进程偶尔先读到还没落盘的旧值（空），要等 15 分钟才恢复。
+        // 现在放到主线程立刻 reload 一次，0.4 秒后再补一次（等共享区落盘）。
+        DispatchQueue.main.async {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+        // 编码/写入失败时记一笔，车辆信息页的诊断行会标出来
+        lastWidgetWriteOK = ok
     }
+
+    /// 1.88：最近一次写小组件共享区是否成功（诊断用）
+    private(set) var lastWidgetWriteOK: Bool?
 
     /// 只重读预约设置（保存 / 取消之后调）
     func refreshReserve() {
@@ -5935,7 +5973,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1150a"
+    static let buildTag = "b1152a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -12370,9 +12408,12 @@ struct LLBExtraCell: View {
         case 0: return LLBStatCell.num(st.range, decimals: -1)
         case 1: return LLBStatCell.num(st.soc, decimals: -1)
         case 2:
-            let a = LLBExtraCell.trimmed(st.accPos)
-            if a.isEmpty { return "—" }
-            return a == "0" ? "未上电" : "已上电"
+            // 1.89：不能只看 accActPos（这台车远程上电后仍为 0），改综合电压/电流/档位判断
+            let hasAny = !LLBExtraCell.trimmed(st.accPos).isEmpty
+                || !LLBExtraCell.trimmed(st.voltage).isEmpty
+                || !LLBExtraCell.trimmed(st.current).isEmpty
+            if !hasAny { return "—" }
+            return st.powerText
         case 3:
             let a = LLBExtraCell.trimmed(st.doorOpen)
             if a.isEmpty { return "—" }
@@ -12635,6 +12676,9 @@ struct VehicleInfoPage: View {
                     noteLine
                 }
                 LLBAccountCard()
+                if llb.configured {
+                    widgetDiag
+                }
             }
             .padding(16)
             .padding(.bottom, 12)
@@ -12669,6 +12713,35 @@ struct VehicleInfoPage: View {
                 showCharge = true
             }
         }
+    }
+
+    // MARK: 1.88 小组件共享区诊断
+
+    /// 主 App 自己从 App Group 读回来的车况共享数据：
+    /// - 「已写入 14:32:05 · 健康度 93%」= App 侧写/读都正常，小组件还空就是 Widget 端没刷新到；
+    /// - 「还没写入」= 车况还没成功写进共享区（刷新一次车况会自动写）。
+    private var widgetDiag: some View {
+        let info = SharedKit.loadLLB()
+        let has = info.updatedAt > 0
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "HH:mm:ss"
+        let t = has ? f.string(from: Date(timeIntervalSince1970: info.updatedAt)) : "--"
+        var txt = has ? "小组件共享区：已写入 " + t : "小组件共享区：还没写入（刷新一次车况后自动写入）"
+        if has && !info.health.isEmpty { txt += " · 健康度 " + info.health + "%" }
+        if llb.lastWidgetWriteOK == false { txt += " · 写入返回失败" }
+        return HStack(spacing: 6) {
+            Image(systemName: has ? "checkmark.circle.fill" : "exclamationmark.circle")
+                .font(.system(size: 11))
+                .foregroundColor(has ? UI.ok : UI.warn)
+            Text(txt)
+                .font(.system(size: 11))
+                .foregroundColor(UI.dim)
+                .fixedSize(horizontal: false, vertical: true)
+                .lineLimit(2)
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 4)
     }
 
     // MARK: 车辆信息 9 项
@@ -12715,10 +12788,17 @@ struct VehicleInfoPage: View {
     }
 
     /// 车名 / 车况 / 采集时间，一行小字（电量 / 续航 / 里程等都在网格里，这里不重复）
+    ///
+    /// 1.89：不再显示接口的 `statusName`（这台车熄火时它也返回「补电中」，会误报正在补电）。
+    /// 这里改成本地按真实读数推算的状态：充电中 / 已上电 / 未上电。
     private func subline(_ st: LLBStatus) -> String {
         var parts: [String] = []
         if !st.carName.isEmpty { parts.append(st.carName) }
-        if !st.vehicleStatus.isEmpty { parts.append(st.vehicleStatus) }
+        if st.isCharging {
+            parts.append("充电中")
+        } else if !st.voltage.isEmpty || !st.current.isEmpty || !st.accPos.isEmpty {
+            parts.append(st.powerText)
+        }
         if !st.collectTime.isEmpty { parts.append("采集 \(st.collectTime)") }
         return parts.joined(separator: " · ")
     }
@@ -13297,7 +13377,10 @@ struct ChargeDetailSheet: View {
         return v == "—" ? "—" : v + " V"
     }
 
+    /// 充电功率：只在**确实在充电**时才用 电压×电流÷1000 推算。
+    /// 1.89：车辆只上电不充电时同样有 299V / 4.9A（DC-DC 工作），以前会误显示成「1.5kW 慢充」。
     private var powerText: String {
+        guard isCharging else { return "—" }
         guard let v = Double(st.voltage.trimmingCharacters(in: .whitespacesAndNewlines)),
               let a = Double(st.current.trimmingCharacters(in: .whitespacesAndNewlines)),
               v > 0, a > 0 else { return "—" }
@@ -13305,6 +13388,7 @@ struct ChargeDetailSheet: View {
     }
 
     private var chargeKind: String {
+        guard isCharging else { return "—" }
         let v = Double(st.voltage.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         let a = Double(st.current.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         if v > 450 || a >= 30 { return "快充" }
@@ -13312,6 +13396,7 @@ struct ChargeDetailSheet: View {
     }
 
     private var remainText: String {
+        guard isCharging else { return "—" }
         if socValue >= 100 { return "已充满" }
         return "-"
     }
@@ -13403,6 +13488,13 @@ struct ChargeDetailSheet: View {
                                     kv("剩余时间", remainText)
                                     Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
                                 }
+                            }
+
+                            if !isCharging {
+                                Text("当前未在充电：充电类型、充电功率、剩余时间不推算；上方电压 / 电流是动力电池实时读数（上电后 DC-DC 工作也会有读数）。")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(UI.dim)
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
 
                             Rectangle().fill(UI.line).frame(height: 1)
@@ -17086,6 +17178,10 @@ struct SXKCApp: App {
                         engine.manual(unlock: true)
                     case "lock":
                         engine.manual(unlock: false)
+                    case "open":
+                        // 1.88：点「车辆信息」小组件进来：立刻刷新一次 B 账号车况
+                        //（读完会写共享区并重新加载小组件，空态能马上变成数据）
+                        LLBStore.shared.refresh()
                     default:
                         break
                     }
@@ -17094,6 +17190,9 @@ struct SXKCApp: App {
                     // 没有定时器之后，网络兜底就靠这一次「回到前台」。
                     if p == .active {
                         engine.onForeground()
+                        // 1.88：回到前台也顺手刷一次 B 账号车况（有登录才刷，2 分钟内不重复），
+                        // 保证「车辆信息」小组件的数据是最新的。
+                        LLBStore.shared.refreshIfStale()
                     } else if p == .background {
                         engine.onBackground()
                     }

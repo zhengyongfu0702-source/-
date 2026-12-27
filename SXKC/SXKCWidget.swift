@@ -334,9 +334,12 @@ struct LLBProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<LLBEntry>) -> Void) {
-        let e = LLBEntry(date: Date(), info: SharedKit.loadLLB())
-        // 15 分钟兜底；主 App 每次读到车况都会写共享区并 reloadAllTimelines()
-        completion(Timeline(entries: [e], policy: .after(Date().addingTimeInterval(15 * 60))))
+        let info = SharedKit.loadLLB()
+        let e = LLBEntry(date: Date(), info: info)
+        // 1.88：还没数据时 2 分钟后再读一次（刚登录 / 刚刷新很快能看到，不用等 15 分钟）；
+        // 有数据后 15 分钟兜底。真正让小组件变新的还是主 App 每次读到车况的 reload。
+        let gap: TimeInterval = info.updatedAt > 0 ? 15 * 60 : 2 * 60
+        completion(Timeline(entries: [e], policy: .after(Date().addingTimeInterval(gap))))
     }
 }
 
@@ -396,6 +399,8 @@ struct LLBWidgetView: View {
             }
         }
         .widgetBackground(Color(UIColor.systemBackground))
+        // 1.88：点小组件打开 App 刷新车况（没数据时也方便直接去刷新）
+        .widgetURL(SharedKit.openURL)
     }
 
     private var content: some View {
@@ -460,6 +465,20 @@ struct LLBWidgetView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    /// 1.88：空状态分三种，一眼知道卡在哪一环：
+    /// - 共享区里根本没有车况数据（主 App 还没写进来）
+    /// - 有原始数据但解不出来（数据坏了 / 版本不一致）
+    /// - 旧「开关锁」快照有数据、车况没有（说明 App Group 通，只是车况没同步到）
+    private var emptyHint: String {
+        if SharedKit.rawLLBExists() {
+            return "已有车况数据但读不出来 · 请重装本版"
+        }
+        if SharedKit.hasData {
+            return "共享区正常，还没收到车况 · 打开 App 刷新一次"
+        }
+        return "打开「五菱控车 → 设置 → 车辆信息与充电」登录后显示"
+    }
+
     private var emptyView: some View {
         VStack(spacing: 6) {
             Image(systemName: "car.fill")
@@ -468,7 +487,7 @@ struct LLBWidgetView: View {
             Text("车辆信息")
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundColor(ink)
-            Text("打开「五菱控车 → 设置 → 车辆信息与充电」登录后显示")
+            Text(emptyHint)
                 .font(.system(size: 10.5))
                 .foregroundColor(dim)
                 .multilineTextAlignment(.center)

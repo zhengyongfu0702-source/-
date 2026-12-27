@@ -106,6 +106,12 @@ enum SharedKit {
 
         static let empty = LLBInfo()
 
+        /// 1.88：显式声明字段名，避免依赖编译器自动合成（解码容错要逐字段读）
+        enum CodingKeys: String, CodingKey {
+            case carName, health, remainingEnergy, batteryTemp, motorTemp, invTemp
+            case voltage, lowBatVol, current, charging, soc, range, updatedAt
+        }
+
         // 缺字段的旧数据也能解出来（以后加字段不会把旧缓存读崩）
         init() {}
 
@@ -143,14 +149,24 @@ enum SharedKit {
         }
     }
 
-    static func saveLLB(_ x: LLBInfo) {
-        guard let d = defaults, let data = try? JSONEncoder().encode(x) else { return }
+    @discardableResult
+    static func saveLLB(_ x: LLBInfo) -> Bool {
+        guard let d = defaults, let data = try? JSONEncoder().encode(x) else { return false }
         d.set(data, forKey: llbKey)
+        // 1.88：写完立刻落盘。主 App 写完马上 reload，小组件进程有时先读到旧缓存（空），
+        // 要等下一次刷新才有数据——synchronize() 让共享区立刻可见。
+        _ = d.synchronize()
+        return true
     }
 
     static func loadLLB() -> LLBInfo {
         guard let d = defaults, let data = d.data(forKey: llbKey),
               let x = try? JSONDecoder().decode(LLBInfo.self, from: data) else { return .empty }
         return x
+    }
+
+    /// 1.88 诊断：共享区里有没有这份原始数据（用来区分「没写进来」和「写了但解不出来」）
+    static func rawLLBExists() -> Bool {
+        return defaults?.data(forKey: llbKey) != nil
     }
 }
