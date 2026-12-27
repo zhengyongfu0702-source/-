@@ -6602,7 +6602,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2081a"
+    static let buildTag = "b2101a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -10891,20 +10891,20 @@ struct BigButton: View {
                         .scaleEffect(0.68)
                         .frame(width: 21, height: 21)
                 } else if let open = lockOpen {
-                    LockGlyph(open: open, size: 21)
+                    LockGlyph(open: open, size: 24)
                         .foregroundColor(fg)
                 } else if !icon.isEmpty {
                     Image(systemName: icon)
-                        .font(.system(size: 16, weight: .semibold))
-                        .frame(width: 21, height: 21)
+                        .font(.system(size: 18, weight: .semibold))
+                        .frame(width: 24, height: 24)
                 }
                 Text(title)
-                    .font(.system(size: 16.5, weight: .semibold))
+                    .font(.system(size: 18, weight: .semibold))
                     .tracking(0.6)
             }
             .foregroundColor(fg)
             .frame(maxWidth: .infinity)
-            .frame(height: 50)
+            .frame(height: 58)
             .background(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
                     .fill(bg)
@@ -11485,6 +11485,25 @@ struct MainView: View {
     /// 1.73：行驶车速放大到与「已锁车」同级（38pt），一眼就能看到；停车时电压/温度保持小号。
     /// 云端还没数据时什么都不占位，保持原来的留白。
     @ViewBuilder
+    /// 2.08：三类提醒（开锁锁车结果 / 自动模式警告 / 刷新与启动熄火结果）
+    /// 合并成「已锁车」大字正下方一行。优先级：⚠ 警告 > 操作结果 > 刷新结论。
+    private var heroNote: (text: String, color: Color)? {
+        if e.whyText.hasPrefix("⚠") {
+            return (e.whyText, UI.warn)
+        }
+        if !e.lastResult.isEmpty {
+            let c: Color = e.lastResult.hasPrefix("✓") ? UI.ok
+                : (e.lastResult.hasPrefix("✗") ? UI.warn : UI.dim)
+            return (e.lastResult, c)
+        }
+        if !e.refreshNote.isEmpty {
+            let c: Color = e.refreshNote.hasPrefix("✓") ? UI.ok
+                : (e.refreshNote.hasPrefix("✗") ? UI.warn : UI.dim)
+            return (e.refreshNote, c)
+        }
+        return nil
+    }
+
     private var heroReadout: some View {
         if liveSpeed > 0 {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -11755,14 +11774,23 @@ struct MainView: View {
             }
 
             HStack(alignment: .center, spacing: 11) {
-                Circle()
-                    .fill(armedColor)
-                    .frame(width: 8, height: 8)
-                    .padding(.leading, 1)
-                Text(armedText)
-                    .font(.system(size: 30, weight: .bold))
-                    .tracking(-0.6)
-                    .foregroundColor(UI.text)
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(alignment: .center, spacing: 11) {
+                        Circle()
+                            .fill(armedColor)
+                            .frame(width: 8, height: 8)
+                            .padding(.leading, 1)
+                        Text(armedText)
+                            .font(.system(size: 30, weight: .bold))
+                            .tracking(-0.6)
+                            .foregroundColor(UI.text)
+                    }
+                    if let n = heroNote {
+                        noteLine(n.text, color: n.color, bold: n.text.hasPrefix("✓"))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
                 Spacer(minLength: 6)
                 heroReadout
             }
@@ -11791,28 +11819,6 @@ struct MainView: View {
                 }
                 .buttonStyle(PlainButtonStyle())
                 .padding(.top, 15)
-            }
-
-            if !e.lastResult.isEmpty {
-                noteLine(e.lastResult,
-                         color: e.lastResult.hasPrefix("✓") ? UI.ok
-                             : (e.lastResult.hasPrefix("✗") ? UI.warn : UI.dim),
-                         bold: e.lastResult.hasPrefix("✓"))
-                    .padding(.top, 11)
-            }
-
-            // 「为什么现在不动手」只在有提醒时才出现
-            if e.whyText.hasPrefix("⚠") {
-                noteLine(e.whyText, color: UI.warn, bold: false)
-                    .padding(.top, 8)
-            }
-
-            if !e.refreshNote.isEmpty {
-                noteLine(e.refreshNote,
-                         color: e.refreshNote.hasPrefix("✓") ? UI.ok
-                             : (e.refreshNote.hasPrefix("✗") ? UI.warn : UI.dim),
-                         bold: false)
-                    .padding(.top, 8)
             }
         }
         .padding(.horizontal, 20)
@@ -11896,23 +11902,23 @@ struct MainView: View {
         Rectangle()
             .fill(UI.line)
             .frame(width: 1)
-            .padding(.vertical, 10)
+            .padding(.vertical, 7)
             .padding(.leading, 14)
     }
 
     private func metricCell(value: String, label: String, dot: Color?, isFirst: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(value)
-                .font(.system(size: 15, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(UI.text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
             HStack(spacing: 4) {
                 if let d = dot {
-                    Circle().fill(d).frame(width: 5, height: 5)
+                    Circle().fill(d).frame(width: 4, height: 4)
                 }
                 Text(label)
-                    .font(.system(size: 10.5))
+                    .font(.system(size: 9.5))
                     .foregroundColor(UI.dim)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
@@ -11920,7 +11926,7 @@ struct MainView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.leading, isFirst ? 0 : 14)
-        .padding(.vertical, 10)
+        .padding(.vertical, 7)
     }
 
     // MARK: 主操作
@@ -11992,7 +11998,7 @@ struct MainView: View {
     }
 
     private func miniButton(title: String, icon: String, enabled: Bool,
-                            iconSize: CGFloat = 18,
+                            iconSize: CGFloat = 22,
                             action: @escaping () -> Void) -> some View {
         Button(action: {
             Haptic.tap()
@@ -12001,15 +12007,15 @@ struct MainView: View {
             VStack(spacing: 7) {
                 Image(systemName: icon)
                     .font(.system(size: iconSize, weight: .regular))
-                    .frame(height: 20)
+                    .frame(height: 24)
                     .foregroundColor(enabled ? UI.text.opacity(0.82) : UI.text.opacity(0.22))
                 Text(title)
-                    .font(.system(size: 11))
+                    .font(.system(size: 12.5))
                     .tracking(0.2)
                     .foregroundColor(enabled ? UI.dim : UI.dim.opacity(0.35))
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
+            .padding(.vertical, 12)
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
