@@ -165,6 +165,52 @@ enum Crypto {
         let inner = sha1(ipad + Array(text.utf8))
         return Hex.of(sha1(opad + inner))
     }
+
+    // MARK: - 1.84：菱菱邦（52Car 渠道）用的 AES-128-CBC / SHA-256
+
+    /// AES-128-CBC + PKCS7（IV 全 0）。
+    ///
+    /// 只用来解 52Car 的 `sd` 包裹响应：Base64 → 本函数解密 → 再 Base64 → JSON。
+    /// 实测这组请求头下服务端直接回明文 JSON，走不到这里；留着是防某天被切回加密。
+    static func aesCbcDecrypt(key: [UInt8], iv: [UInt8], data: [UInt8]) throws -> [UInt8] {
+        guard key.count == 16, iv.count == 16 else { throw CryptoError.badKeySize }
+        guard !data.isEmpty else { return [] }
+        var out = [UInt8](repeating: 0, count: data.count + 16)
+        let outCap = out.count
+        var outLen = 0
+        let status: CCCryptorStatus = key.withUnsafeBytes { kp -> CCCryptorStatus in
+            iv.withUnsafeBytes { ip -> CCCryptorStatus in
+                data.withUnsafeBytes { dp -> CCCryptorStatus in
+                    out.withUnsafeMutableBytes { op -> CCCryptorStatus in
+                        CCCrypt(CCOperation(kCCDecrypt),
+                                CCAlgorithm(kCCAlgorithmAES),
+                                CCOptions(kCCOptionPKCS7Padding),
+                                kp.baseAddress, key.count,
+                                ip.baseAddress,
+                                dp.baseAddress, data.count,
+                                op.baseAddress, outCap,
+                                &outLen)
+                    }
+                }
+            }
+        }
+        guard status == kCCSuccess else { throw CryptoError.aesFailed(status) }
+        return Array(out[0..<outLen])
+    }
+
+    /// SHA-256 → 小写 HEX（菱菱邦车控签名：path + token + nonce + 毫秒时间戳 + appVersion）
+    static func sha256Hex(_ text: String) -> String {
+        var digest = [UInt8](repeating: 0, count: Int(CC_SHA256_DIGEST_LENGTH))
+        let bytes = Array(text.utf8)
+        if bytes.isEmpty {
+            CC_SHA256(nil, 0, &digest)
+        } else {
+            bytes.withUnsafeBytes { p in
+                _ = CC_SHA256(p.baseAddress, CC_LONG(bytes.count), &digest)
+            }
+        }
+        return Hex.of(digest).lowercased()
+    }
 }
 
 
@@ -2205,6 +2251,15 @@ enum StoreKey {
     static let selfUnlockSec = "self_unlock_sec"
     /// 1.59：皮肤（system / light / dark），见 ThemeMode
     static let theme = "theme_mode"
+
+    // MARK: 1.84 菱菱邦（52Car 渠道）第二账号
+    // 只放 Token 与 VIN，和 A 账号（tid/btkey/passhash）完全分开；
+    // A 账号退出登录（logout）不会清这两个键。
+
+    /// 菱菱邦 Access Token（粘贴进来的那个）
+    static let llbToken = "llb_token"
+    /// 车辆 VIN（queryDefaultCarStatus 返回后顺手存下，预约充电要用）
+    static let llbVin = "llb_vin"
 }
 
 /// 1.33：内置的高德 Web 服务 key。用户不需要填，开箱就能显示地名。
@@ -2479,6 +2534,20 @@ final class Store {
     var washUntil: Int64 {
         get { return lng(StoreKey.washUntil, 0) }
         set { putLng(StoreKey.washUntil, newValue) }
+    }
+
+    // MARK: - 1.84 菱菱邦（52Car 渠道）
+
+    /// B 账号的 Access Token。读写都顺手去首尾空白，防止粘贴时带换行。
+    var llbToken: String {
+        get { return str(StoreKey.llbToken).trimmingCharacters(in: .whitespacesAndNewlines) }
+        set { put(StoreKey.llbToken, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+
+    /// 车辆 VIN（预约充电接口必传）。读到车况后自动写入。
+    var llbVin: String {
+        get { return str(StoreKey.llbVin) }
+        set { put(StoreKey.llbVin, newValue) }
     }
 }
 
@@ -4036,6 +4105,619 @@ final class NetConn {
 
 
 // ==========================================================================
+//  SXKC/Net/LLBAPI.swift  ——  菱菱邦（52Car 渠道）：车辆信息与预约充电
+// ==========================================================================
+
+/// 1.84：菱菱邦 / 52Car 渠道（B 账号）接口。
+///
+/// 只服务两件事：**车辆信息 9 项**（`queryDefaultCarStatus`）和**预约充电**
+/// （`car/option/smart/charge/query` + `reserve`）。不碰 A 账号（顺心控车 TCP 协议）、
+/// 蓝牙、自动开关锁。
+///
+/// ## 协议要点（对 52Car 1.1.3 实测 + 反汇编核对）
+/// - 域名 `https://carc.baojun.net`，路径 **带 `/sgmw` 前缀**，POST JSON 明文即可；
+/// - 签名：`sha256( path + accessToken + nonce + 毫秒时间戳 + "1920" )` 小写 hex，
+///   其中 `path` 就是 `/sgmw/...` 的完整路径（**必须带 `/sgmw`**），`nonce` 是 32 位
+///   无横线 hex，末尾 `"1920"` 是 appVersion/appVersionCode；
+/// - 请求头固定带 `sgmwaccesstoken / sgmwtimestamp / sgmwnonce / sgmwsignature` 等 24 项；
+/// - 响应正常是明文 JSON（`result:true/false`、`data`、`errorCode`、`errorMessage`）；
+///   个别情况下服务端会用 `{"sd":"M<base64>"}` 包裹：去首字符 M → Base64 → AES-128-CBC
+///   （key `F6F472F595B511EA9237685B35A8F866`，IV 全 0）→ 再 Base64 → JSON，
+///   这里留了 `decodeSD` 兜底。
+
+enum LLBError: LocalizedError {
+    case noToken
+    case network(String)
+    case api(String)
+    case badResponse
+
+    var errorDescription: String? {
+        switch self {
+        case .noToken: return "还没填菱菱邦 Token"
+        case .network(let s): return s
+        case .api(let s): return s
+        case .badResponse: return "返回格式不对"
+        }
+    }
+}
+
+/// 车辆信息 9 项 + 顺手带上的读数（来自 `data.carStatus` / `data.carInfo`）。
+///
+/// 字段名来自实测响应（2026-12-27，五菱之光 EV / 五菱 k-car，采集时间 10:54:48）：
+/// - 电池健康度 93% → `batSOH`（`batHealth` 同值）
+/// - 电池剩余度数 6.8 度 → `leftBatteryPower`
+/// - 电池温度 8℃ → `batAvgTemp`（另有 `batMinTemp` / `batMaxTemp`）
+/// - 电机温度 9℃ → `tmActTemp`
+/// - 控制器温度 8℃ → `invActTemp`
+/// - 小电瓶电压 12.38V → `lowBatVol`（直接是伏，不是十倍）
+/// - 当前电压 10.9V → `voltage`
+/// - 当前电流 0A → `current`
+/// - 插枪 / 充电：`charging`（0/1）、`vecChrgingSts`、`wireConnect`（这台车恒为空串）、
+///   `statusName`（"补电中" 等）
+struct LLBStatus {
+    var batteryHealth = ""
+    var remainingEnergy = ""
+    var batteryTemp = ""
+    var motorTemp = ""
+    var invTemp = ""
+    var lowBatVol = ""
+    var voltage = ""
+    var current = ""
+    var soc = ""
+    var range = ""
+    var charging = ""
+    var vecSts = ""
+    var wireConnect = ""
+    var rechargeStatus = ""
+    var vehicleStatus = ""
+    var collectTime = ""
+    var vin = ""
+    var carName = ""
+    var carType = ""
+    // 1.85：车辆概况（52Car 车辆卡同款数据）
+    var mileage = ""      // 总里程（mileage，米/整数公里）
+    var doorOpen = ""     // doorOpenStatus：0 全关 / 非 0 有门开着
+    var windowOpen = ""   // windowStatus：0 全关 / 非 0 有窗开着
+    var accPos = ""       // accActPos：0 未上电
+
+    /// 充电中：`charging == "1"` 或 `vecChrgingSts == "1"`
+    var isCharging: Bool {
+        return charging == "1" || vecSts == "1"
+    }
+
+    /// 插枪状态：1 已插枪 / 0 未插枪 / nil 无法判断。
+    ///
+    /// `wireConnect` 是充电线连接字段，但这台车恒为空串；为空时退回充电状态字段近似：
+    /// 正在充电必然插着枪，没在充电按未插枪算。以后车机给了 `wireConnect` 就以它为准。
+    var plugState: Int? {
+        let w = wireConnect.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !w.isEmpty {
+            return (w == "1" || w.lowercased() == "true") ? 1 : 0
+        }
+        return isCharging ? 1 : 0
+    }
+
+    var plugText: String {
+        if isCharging { return "充电中" }
+        switch plugState {
+        case .some(1): return "已插枪"
+        case .some(0): return "未插枪"
+        default: return "—"
+        }
+    }
+}
+
+/// 预约充电（每日循环时段）。`charge/query` 的 `data` 字段：
+/// `startHour / startMinute / endHour / endMinute / chargeLimit / chargeModel /
+/// chargeRequest / collectTime`（未预约时服务端**不返回 data**）。
+struct LLBReserve {
+    var startHour = ""
+    var startMinute = ""
+    var endHour = ""
+    var endMinute = ""
+    var chargeLimit = ""
+    var chargeModel = ""
+    var chargeRequest = ""
+    var collectTime = ""
+
+    var hasReservation: Bool {
+        return !startHour.isEmpty && !startMinute.isEmpty
+            && !endHour.isEmpty && !endMinute.isEmpty
+    }
+
+    private static func hh(_ h: String, _ m: String) -> String {
+        guard let hi = Int(h), let mi = Int(m) else { return "--:--" }
+        return String(format: "%02d:%02d", hi, mi)
+    }
+
+    var startText: String { return LLBReserve.hh(startHour, startMinute) }
+    var endText: String { return LLBReserve.hh(endHour, endMinute) }
+
+    var text: String {
+        return hasReservation ? "每天 \(startText)–\(endText)" : "未设置"
+    }
+}
+
+enum LLBAPI {
+
+    static let base = "https://carc.baojun.net"
+    static let appVersion = "1920"
+    static let appCode = "sgmw_llb"
+    static let clientID = "2019041810222516127"
+    static let clientSecret = "8c5a7a7d7d6f4a5e8c6b8d9e0f1a2b3c"
+    static let aesKeyHex = "F6F472F595B511EA9237685B35A8F866"
+
+    // MARK: 签名与请求
+
+    private static func nowMillis() -> String {
+        let t = Date().timeIntervalSince1970 * 1000.0
+        return String(Int64(t))
+    }
+
+    private static func makeNonce() -> String {
+        return UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+    }
+
+    /// 车控签名：`sha256(path + token + nonce + ts + "1920")`，小写 hex。
+    /// `path` 必须带 `/sgmw` 前缀（实测少了或去掉了会报 `500011 车控签名不合规`）。
+    static func signature(path: String, token: String, nonce: String, ts: String) -> String {
+        return Crypto.sha256Hex(path + token + nonce + ts + appVersion)
+    }
+
+    private static func headers(path: String, token: String, ts: String, nonce: String) -> [String: String] {
+        return [
+            "Content-Type": "application/json; charset=UTF-8",
+            "Accept": "application/json",
+            "User-Agent": "okhttp/4.9.0",
+            "channel": "lingbang",
+            "platform": "Android",
+            "appVersionCode": appVersion,
+            "version": appVersion,
+            "imei": "unknown",
+            "deviceModel": "V1938CT",
+            "deviceBrand": "vivo",
+            "deviceType": "Android",
+            "accessChannel": "1",
+            "sgmwaccesstoken": token,
+            "sgmwtimestamp": ts,
+            "sgmwnonce": nonce,
+            "safe-level": "0",
+            "sgmwclientid": clientID,
+            "sgmwclientsecret": clientSecret,
+            "sgmwappcode": appCode,
+            "sgmwappversion": appVersion,
+            "sgmwsystemversion": "10",
+            "sgmwplatformno": "android",
+            "sgmwsignature": signature(path: path, token: token, nonce: nonce, ts: ts)
+        ]
+    }
+
+    private static func isOK(_ j: [String: Any]) -> Bool {
+        if let b = j["result"] as? Bool { return b }
+        if let n = j["result"] as? NSNumber { return n.boolValue }
+        if let s = j["result"] as? String { return s == "true" || s == "1" }
+        return false
+    }
+
+    private static func errorText(_ j: [String: Any]) -> String {
+        let msg = (j["errorMessage"] as? String) ?? (j["message"] as? String) ?? ""
+        var code = ""
+        if let c = j["errorCode"] as? String { code = c }
+        else if let c = j["errorCode"] as? NSNumber { code = c.stringValue }
+        if msg.isEmpty && code.isEmpty { return "接口返回失败" }
+        if code.isEmpty { return msg }
+        if msg.isEmpty { return "错误码 \(code)" }
+        return "\(msg)（\(code)）"
+    }
+
+    /// POST 一个接口，返回解析后的整包字典（`result:true` 才算成功）。
+    /// 回调已在主线程。
+    static func call(_ path: String, body: [String: Any], token: String,
+                     completion: @escaping (Result<[String: Any], Error>) -> Void) {
+        let tk = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !tk.isEmpty else {
+            DispatchQueue.main.async { completion(.failure(LLBError.noToken)) }
+            return
+        }
+        guard let url = URL(string: base + path) else {
+            DispatchQueue.main.async { completion(.failure(LLBError.badResponse)) }
+            return
+        }
+        let ts = nowMillis()
+        let nonce = makeNonce()
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 20
+        let h = headers(path: path, token: tk, ts: ts, nonce: nonce)
+        for (k, v) in h {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
+        req.httpBody = (try? JSONSerialization.data(withJSONObject: body, options: [])) ?? Data("{}".utf8)
+
+        URLSession.shared.dataTask(with: req) { data, _, err in
+            if let err = err {
+                let msg = "网络错误：\(err.localizedDescription)"
+                DispatchQueue.main.async { completion(.failure(LLBError.network(msg))) }
+                return
+            }
+            let raw = data ?? Data()
+            var json = LLBAPI.parseJSON(raw)
+            if let j = json, let sd = j["sd"] as? String {
+                json = LLBAPI.decodeSD(sd)
+            }
+            guard let j = json else {
+                DispatchQueue.main.async { completion(.failure(LLBError.badResponse)) }
+                return
+            }
+            if LLBAPI.isOK(j) {
+                DispatchQueue.main.async { completion(.success(j)) }
+            } else {
+                let msg = LLBAPI.errorText(j)
+                DispatchQueue.main.async { completion(.failure(LLBError.api(msg))) }
+            }
+        }.resume()
+    }
+
+    private static func parseJSON(_ data: Data) -> [String: Any]? {
+        guard !data.isEmpty else { return nil }
+        guard let obj = try? JSONSerialization.jsonObject(with: data, options: []) else { return nil }
+        return obj as? [String: Any]
+    }
+
+    /// 解 `{"sd":"M<base64>"}` 包裹：去首字符 M → Base64 → AES-128-CBC(零 IV) → 再 Base64 → JSON。
+    /// 实测这组请求头下服务端直接给明文，走不到这里；留着兜底。
+    private static func decodeSD(_ s: String) -> [String: Any]? {
+        guard s.count > 1 else { return nil }
+        let b64 = String(s.dropFirst())
+        guard let outer = Data(base64Encoded: b64, options: []) else { return nil }
+        let key = Hex.to(aesKeyHex)
+        let iv = [UInt8](repeating: 0, count: 16)
+        guard let plain = try? Crypto.aesCbcDecrypt(key: key, iv: iv, data: [UInt8](outer)) else { return nil }
+        guard let text = String(bytes: plain, encoding: .utf8) else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let inner = Data(base64Encoded: trimmed, options: []) else { return nil }
+        // 少数响应会在外层再套 gzip（1f 8b）；当前请求头下没有遇到过，遇到就按解析失败处理
+        if inner.count > 2 && inner[0] == 0x1f && inner[1] == 0x8b { return nil }
+        return parseJSON(inner)
+    }
+
+    // MARK: 取值工具
+
+    private static func val(_ d: [String: Any], _ k: String) -> String {
+        guard let v = d[k] else { return "" }
+        if let s = v as? String { return s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        if let n = v as? NSNumber { return n.stringValue }
+        return "\(v)"
+    }
+
+    // MARK: 车辆信息
+
+    /// 车辆信息：`/sgmw/userCarRelation/queryDefaultCarStatus`（body `{}`，取默认车辆）。
+    static func fetchStatus(token: String, completion: @escaping (Result<LLBStatus, Error>) -> Void) {
+        call("/sgmw/userCarRelation/queryDefaultCarStatus", body: [:], token: token) { res in
+            switch res {
+            case .failure(let e):
+                completion(.failure(e))
+            case .success(let j):
+                guard let data = j["data"] as? [String: Any] else {
+                    completion(.failure(LLBError.badResponse))
+                    return
+                }
+                let cs = data["carStatus"] as? [String: Any] ?? [:]
+                let ci = data["carInfo"] as? [String: Any] ?? [:]
+                var st = LLBStatus()
+                st.batteryHealth = val(cs, "batSOH")
+                if st.batteryHealth.isEmpty { st.batteryHealth = val(cs, "batHealth") }
+                st.remainingEnergy = val(cs, "leftBatteryPower")
+                st.batteryTemp = val(cs, "batAvgTemp")
+                st.motorTemp = val(cs, "tmActTemp")
+                st.invTemp = val(cs, "invActTemp")
+                st.lowBatVol = val(cs, "lowBatVol")
+                st.voltage = val(cs, "voltage")
+                st.current = val(cs, "current")
+                st.soc = val(cs, "batterySoc")
+                st.range = val(cs, "leftMileage")
+                st.mileage = val(cs, "mileage")
+                // 门窗总状态；总字段缺了再用分门 / 分窗兜底（door1..4、tailDoor、window1..4）
+                st.doorOpen = val(cs, "doorOpenStatus")
+                if st.doorOpen.isEmpty {
+                    let parts = ["door1OpenStatus", "door2OpenStatus", "door3OpenStatus",
+                                 "door4OpenStatus", "tailDoorOpenStatus"]
+                        .map { val(cs, $0) }
+                        .filter { !$0.isEmpty }
+                    if !parts.isEmpty { st.doorOpen = parts.contains("1") ? "1" : "0" }
+                }
+                st.windowOpen = val(cs, "windowStatus")
+                if st.windowOpen.isEmpty {
+                    let parts = ["window1Status", "window2Status", "window3Status", "window4Status"]
+                        .map { val(cs, $0) }
+                        .filter { !$0.isEmpty }
+                    if !parts.isEmpty { st.windowOpen = parts.contains("1") ? "1" : "0" }
+                }
+                st.accPos = val(cs, "accActPos")
+                st.charging = val(cs, "charging")
+                st.vecSts = val(cs, "vecChrgingSts")
+                st.wireConnect = val(cs, "wireConnect")
+                st.rechargeStatus = val(cs, "rechargeStatus")
+                st.vehicleStatus = val(cs, "statusName")
+                st.collectTime = val(cs, "collectTime")
+                st.vin = val(ci, "vin")
+                st.carName = val(ci, "carName")
+                st.carType = val(ci, "carTypeName")
+                completion(.success(st))
+            }
+        }
+    }
+
+    // MARK: 昨日行驶里程（1.85）
+
+    /// `/sgmw/car/yesterday/mileage`，body `{"vin": VIN}`。
+    /// 实测返回：`{"result":true,"data":{"trip":80,"showSmartParking":false}}`，
+    /// `trip` 是数字（公里）。失败 / 无数据返回空串，界面显示「—」。
+    static func fetchYesterday(token: String, vin: String,
+                               completion: @escaping (Result<String, Error>) -> Void) {
+        call("/sgmw/car/yesterday/mileage", body: ["vin": vin], token: token) { res in
+            switch res {
+            case .failure(let e):
+                completion(.failure(e))
+            case .success(let j):
+                let d = j["data"] as? [String: Any] ?? [:]
+                completion(.success(val(d, "trip")))
+            }
+        }
+    }
+
+    // MARK: 预约充电
+
+    /// 当前预约：`/sgmw/car/option/smart/charge/query`，body `{"vin": VIN}`。
+    /// 没预约时服务端返回 `result:true` 但没有 `data` 字段 → 解析成空 `LLBReserve`。
+    static func fetchReserve(token: String, vin: String, completion: @escaping (Result<LLBReserve, Error>) -> Void) {
+        call("/sgmw/car/option/smart/charge/query", body: ["vin": vin], token: token) { res in
+            switch res {
+            case .failure(let e):
+                completion(.failure(e))
+            case .success(let j):
+                let d = j["data"] as? [String: Any] ?? [:]
+                var rv = LLBReserve()
+                rv.startHour = val(d, "startHour")
+                rv.startMinute = val(d, "startMinute")
+                rv.endHour = val(d, "endHour")
+                rv.endMinute = val(d, "endMinute")
+                rv.chargeLimit = val(d, "chargeLimit")
+                rv.chargeModel = val(d, "chargeModel")
+                rv.chargeRequest = val(d, "chargeRequest")
+                rv.collectTime = val(d, "collectTime")
+                completion(.success(rv))
+            }
+        }
+    }
+
+    private static func isoSec(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f.string(from: d)
+    }
+
+    /// 保存预约：`/sgmw/car/option/smart/charge/reserve`。
+    ///
+    /// 52Car 的请求体（反汇编核对）：`vin`、`startTime`、`endTime`、`status = 1`；
+    /// 时间是本地时间字符串 `yyyy-MM-dd HH:mm:ss`（日期取今天，只用到时、分）。
+    static func saveReserve(token: String, vin: String,
+                            startHour: Int, startMinute: Int,
+                            endHour: Int, endMinute: Int,
+                            completion: @escaping (Result<Bool, Error>) -> Void) {
+        let cal = Calendar.current
+        let now = Date()
+        let start = cal.date(bySettingHour: startHour, minute: startMinute, second: 0, of: now) ?? now
+        var end = cal.date(bySettingHour: endHour, minute: endMinute, second: 0, of: now) ?? now
+        // 结束必须晚于开始（52Car 界面同样拦这一条）
+        if end <= start { end = cal.date(byAdding: .day, value: 1, to: end) ?? end }
+        let body: [String: Any] = [
+            "vin": vin,
+            "startTime": isoSec(start),
+            "endTime": isoSec(end),
+            "status": 1
+        ]
+        call("/sgmw/car/option/smart/charge/reserve", body: body, token: token) { res in
+            switch res {
+            case .failure(let e):
+                completion(.failure(e))
+            case .success:
+                completion(.success(true))
+            }
+        }
+    }
+
+    /// 取消预约：同一个 `reserve` 接口，`status = 0`；
+    /// 52Car 的做法是 `startTime = 现在`、`endTime = 现在 + 120 秒`（反汇编核对）。
+    static func cancelReserve(token: String, vin: String,
+                              completion: @escaping (Result<Bool, Error>) -> Void) {
+        let now = Date()
+        let end = now.addingTimeInterval(120)
+        let body: [String: Any] = [
+            "vin": vin,
+            "startTime": isoSec(now),
+            "endTime": isoSec(end),
+            "status": 0
+        ]
+        call("/sgmw/car/option/smart/charge/reserve", body: body, token: token) { res in
+            switch res {
+            case .failure(let e):
+                completion(.failure(e))
+            case .success:
+                completion(.success(true))
+            }
+        }
+    }
+}
+
+/// 1.84：B 账号（菱菱邦 / 52Car 渠道）的前台状态。
+///
+/// 和 `AutoEngine` 完全独立：这里只读车辆信息与预约充电，不发任何控车指令，
+/// 也不参与蓝牙 / 自动开关锁 / 小组件。
+final class LLBStore: ObservableObject {
+
+    static let shared = LLBStore()
+
+    @Published var token: String
+    @Published var status: LLBStatus?
+    @Published var reserve: LLBReserve?
+    @Published var loading = false
+    @Published var reserveBusy = false
+    /// 最近一次结论：`✓ 已更新` / `✗ 网络错误：…` 等，直接显示在卡片下方
+    @Published var note = ""
+    /// 1.85：昨日行驶里程（公里，`/car/yesterday/mileage` 的 `data.trip`；读不到为空）
+    @Published var yesterdayTrip = ""
+
+    private var lastFetch: Date?
+
+    init() {
+        token = Store.shared.llbToken
+    }
+
+    var configured: Bool {
+        return !token.isEmpty
+    }
+
+    /// 预约充电要用的 VIN：优先本次车况里的，其次存下来的
+    var vin: String {
+        if let v = status?.vin, !v.isEmpty { return v }
+        return Store.shared.llbVin
+    }
+
+    func setToken(_ t: String) {
+        let v = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        Store.shared.llbToken = v
+        token = v
+        lastFetch = nil
+        note = ""
+        if v.isEmpty {
+            status = nil
+            reserve = nil
+            yesterdayTrip = ""
+            Store.shared.llbVin = ""
+        }
+    }
+
+    /// 页面出现时调：没读过或超过 2 分钟就自动读一次
+    func refreshIfStale() {
+        guard configured, !loading else { return }
+        if status != nil, let t = lastFetch, Date().timeIntervalSince(t) < 120 { return }
+        refresh()
+    }
+
+    /// 读车辆信息，成功后紧接着读预约设置
+    func refresh() {
+        guard configured, !loading else { return }
+        loading = true
+        note = ""
+        LLBAPI.fetchStatus(token: token) { [weak self] res in
+            guard let self = self else { return }
+            switch res {
+            case .failure(let err):
+                self.loading = false
+                self.note = "✗ " + err.localizedDescription
+            case .success(let st):
+                self.status = st
+                self.lastFetch = Date()
+                if !st.vin.isEmpty { Store.shared.llbVin = st.vin }
+                let v = st.vin.isEmpty ? Store.shared.llbVin : st.vin
+                if v.isEmpty {
+                    self.loading = false
+                    self.note = "✓ 车辆信息已更新（没拿到 VIN，预约未读）"
+                    return
+                }
+                LLBAPI.fetchYesterday(token: self.token, vin: v) { r3 in
+                    if case .success(let trip) = r3 {
+                        self.yesterdayTrip = trip
+                    } else {
+                        self.yesterdayTrip = ""
+                    }
+                    LLBAPI.fetchReserve(token: self.token, vin: v) { r2 in
+                        self.loading = false
+                        switch r2 {
+                        case .failure(let err):
+                            self.note = "✓ 车辆信息已更新 · 预约读取失败：" + err.localizedDescription
+                        case .success(let rv):
+                            self.reserve = rv
+                            self.note = "✓ 已更新"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 只重读预约设置（保存 / 取消之后调）
+    func refreshReserve() {
+        guard configured else { return }
+        let v = vin
+        guard !v.isEmpty else { return }
+        LLBAPI.fetchReserve(token: token, vin: v) { [weak self] res in
+            guard let self = self else { return }
+            if case .success(let rv) = res {
+                self.reserve = rv
+            }
+        }
+    }
+
+    /// 保存预约时段；`done(true)` 表示接口已受理（并已开始刷新预约状态）
+    func saveReserve(startHour: Int, startMinute: Int, endHour: Int, endMinute: Int,
+                     done: @escaping (Bool) -> Void) {
+        guard configured, !reserveBusy else { done(false); return }
+        let v = vin
+        guard !v.isEmpty else {
+            note = "✗ 还没拿到 VIN，先刷新一次车辆信息"
+            done(false)
+            return
+        }
+        reserveBusy = true
+        LLBAPI.saveReserve(token: token, vin: v,
+                           startHour: startHour, startMinute: startMinute,
+                           endHour: endHour, endMinute: endMinute) { [weak self] res in
+            guard let self = self else { return }
+            self.reserveBusy = false
+            switch res {
+            case .success:
+                self.note = "✓ 预约充电已保存"
+                self.refreshReserve()
+                done(true)
+            case .failure(let err):
+                self.note = "✗ 预约充电失败：" + err.localizedDescription
+                done(false)
+            }
+        }
+    }
+
+    /// 取消预约
+    func cancelReserve(done: @escaping (Bool) -> Void) {
+        guard configured, !reserveBusy else { done(false); return }
+        let v = vin
+        guard !v.isEmpty else {
+            note = "✗ 还没拿到 VIN，先刷新一次车辆信息"
+            done(false)
+            return
+        }
+        reserveBusy = true
+        LLBAPI.cancelReserve(token: token, vin: v) { [weak self] res in
+            guard let self = self else { return }
+            self.reserveBusy = false
+            switch res {
+            case .success:
+                self.note = "✓ 已取消预约充电"
+                self.refreshReserve()
+                done(true)
+            case .failure(let err):
+                self.note = "✗ 取消预约失败：" + err.localizedDescription
+                done(false)
+            }
+        }
+    }
+}
+
+
+// ==========================================================================
 //  SXKC/Ble/BleCentral.swift  ——  蓝牙中心（状态帧回调在这里）
 // ==========================================================================
 
@@ -5004,7 +5686,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1146a"
+    static let buildTag = "b1149a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -9769,6 +10451,8 @@ struct MainView: View {
     @State private var engineStart = true
     /// 1.35：全屏地图页
     @State private var showMapPage = false
+    /// 1.84：车辆信息与预约充电弹层（菱菱邦 / 52Car 渠道）
+    @State private var showLLB = false
     /// 1.65：主界面下拉刷新
     @State private var pullBase: CGFloat? = nil
     @State private var pullY: CGFloat = 0
@@ -10058,6 +10742,7 @@ struct MainView: View {
                     metricsBlock
                     actionBlock
                     miniBlock
+                    llbBlock
                     autoBlock
                     refreshButton
                     footer
@@ -10406,6 +11091,23 @@ struct MainView: View {
         .disabled(!enabled)
     }
 
+    // MARK: 1.84 车辆信息（菱菱邦 / 52Car 渠道）
+
+    /// 次要操作条下方一张可点的「车辆信息」卡：3×3 九项 + 预约充电状态。
+    /// 点进整页（VehicleInfoSheet）看详情、读车辆信息、设 / 取消预约。
+    private var llbBlock: some View {
+        VStack(spacing: 0) {
+            Rectangle().fill(UI.line).frame(height: 1)
+            VehicleInfoCard(onOpen: { showLLB = true })
+                .padding(.vertical, 14)
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 4)
+        .sheet(isPresented: $showLLB) {
+            VehicleInfoSheet()
+        }
+    }
+
     // MARK: 自动模式
 
     private var autoBlock: some View {
@@ -10662,6 +11364,8 @@ struct SettingsView: View {
     @EnvironmentObject var e: AutoEngine
     @Environment(\.presentationMode) private var pm
     @AppStorage(StoreKey.theme) private var themeMode = ThemeMode.system.rawValue
+    /// 1.84：菱菱邦第二账号状态（只用来给「车辆信息与充电」入口显示已连接 / 未设置）
+    @ObservedObject var llb = LLBStore.shared
     @State private var showDiag = false
 
     var body: some View {
@@ -10885,6 +11589,14 @@ struct SettingsView: View {
                     NavigationLink(destination: AccountSettingsView().environmentObject(e)) {
                         NavRow(icon: "person.crop.circle",
                                title: "账号与版本", value: e.accountText)
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    hairline
+                    // 1.84：B 账号（菱菱邦 / 52Car 渠道）：车辆信息 9 项 + 预约充电
+                    NavigationLink(destination: VehicleInfoSettingsView()) {
+                        NavRow(icon: "bolt.car",
+                               title: "车辆信息与充电",
+                               value: llb.configured ? "菱菱邦 · 已连接" : "未设置")
                     }
                     .buttonStyle(PlainButtonStyle())
                     hairline
@@ -11257,6 +11969,809 @@ struct AccountSettingsView: View {
                     .cancel(Text("取消"))
                 ]
             )
+        }
+    }
+}
+
+
+// ==========================================================================
+//  SXKC/UI/VehicleInfoView.swift  ——  车辆信息 9 项与预约充电页
+// ==========================================================================
+
+// MARK: - 1.84 车辆信息（菱菱邦 / 52Car 渠道）与预约充电
+
+/// 截图里的 9 项，顺序与截图逐行一致：
+/// 电池健康度 / 电池剩余度数 / 插枪状态 / 电池温度 / 电机温度 / 控制器温度 /
+/// 小电瓶电压 / 当前电压 / 当前电流。
+struct LLBItem {
+    let label: String
+    let unit: String
+    /// 0 健康度 1 剩余度数 2 插枪 3 电池温 4 电机温 5 控制器温 6 小电瓶压 7 当前压 8 当前流
+    let kind: Int
+
+    static let all: [LLBItem] = [
+        LLBItem(label: "电池健康度", unit: "%", kind: 0),
+        LLBItem(label: "电池剩余度数", unit: "度", kind: 1),
+        LLBItem(label: "插枪状态", unit: "", kind: 2),
+        LLBItem(label: "电池温度", unit: "℃", kind: 3),
+        LLBItem(label: "电机温度", unit: "℃", kind: 4),
+        LLBItem(label: "控制器温度", unit: "℃", kind: 5),
+        LLBItem(label: "小电瓶电压", unit: "V", kind: 6),
+        LLBItem(label: "当前电压", unit: "V", kind: 7),
+        LLBItem(label: "当前电流", unit: "A", kind: 8)
+    ]
+}
+
+/// 9 项里的一格：小标签 + 大数值 + 小单位。
+struct LLBStatCell: View {
+    let item: LLBItem
+    let st: LLBStatus
+
+    /// decimals：<0 原样（93 / 6.8），0 取整（温度），1 保留一位（电压 / 电流）
+    static func num(_ s: String, decimals: Int) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "—" }
+        guard let v = Double(t) else { return t }
+        if decimals < 0 { return t }
+        if decimals == 0 { return String(format: "%.0f", v) }
+        return String(format: "%.1f", v)
+    }
+
+    private var valueText: String {
+        switch item.kind {
+        case 0: return LLBStatCell.num(st.batteryHealth, decimals: -1)
+        case 1: return LLBStatCell.num(st.remainingEnergy, decimals: -1)
+        case 2: return st.plugText
+        case 3: return LLBStatCell.num(st.batteryTemp, decimals: 0)
+        case 4: return LLBStatCell.num(st.motorTemp, decimals: 0)
+        case 5: return LLBStatCell.num(st.invTemp, decimals: 0)
+        case 6: return LLBStatCell.num(st.lowBatVol, decimals: 1)
+        case 7: return LLBStatCell.num(st.voltage, decimals: 1)
+        case 8: return LLBStatCell.num(st.current, decimals: 1)
+        default: return "—"
+        }
+    }
+
+    private var unitText: String {
+        if item.kind == 2 { return "" }
+        return valueText == "—" ? "" : item.unit
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(item.label)
+                .font(.system(size: 11))
+                .foregroundColor(UI.dim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(valueText)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundColor(UI.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.65)
+                if !unitText.isEmpty {
+                    Text(unitText)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(UI.dim)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 1.86：截图里另外那几项数据（52Car 车辆卡那批），单独拆成 8 格直接并进「车辆信息」卡，
+/// 不再单独做概况卡。顺序：续航里程 / 电量 / 上电状态 / 车门状态 / 车窗状态 /
+/// 昨日行驶里程 / 总里程 / 刷新时间。
+struct LLBExtraItem {
+    let label: String
+    /// 0 续航 1 电量 2 上电 3 车门 4 车窗 5 昨日里程 6 总里程 7 刷新时间
+    let kind: Int
+
+    static let all: [LLBExtraItem] = [
+        LLBExtraItem(label: "续航里程", kind: 0),
+        LLBExtraItem(label: "电量", kind: 1),
+        LLBExtraItem(label: "上电状态", kind: 2),
+        LLBExtraItem(label: "车门状态", kind: 3),
+        LLBExtraItem(label: "车窗状态", kind: 4),
+        LLBExtraItem(label: "昨日行驶里程", kind: 5),
+        LLBExtraItem(label: "总里程", kind: 6),
+        LLBExtraItem(label: "刷新时间", kind: 7)
+    ]
+}
+
+/// 8 个新数据的小格（4 列）：标签 + 数值 + 单位，样式与上面 9 项同一套，字号小一号。
+///
+/// 字段：续航 `leftMileage`、电量 `batterySoc`、上电 `accActPos`（0 未上电）、
+/// 车门 `doorOpenStatus`、车窗 `windowStatus`、昨日里程 `/car/yesterday/mileage` 的
+/// `data.trip`、总里程 `mileage`、刷新时间 `collectTime` 的时分秒。
+struct LLBExtraCell: View {
+    let item: LLBExtraItem
+    let st: LLBStatus
+    let trip: String
+
+    /// 68180 → 68,180；非数字原样；空 → —
+    static func grouped(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "—" }
+        guard let n = Int(t) else { return t }
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.groupingSeparator = ","
+        f.usesGroupingSeparator = true
+        return f.string(from: NSNumber(value: n)) ?? t
+    }
+
+    private static func trimmed(_ s: String) -> String {
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var valueText: String {
+        switch item.kind {
+        case 0: return LLBStatCell.num(st.range, decimals: -1)
+        case 1: return LLBStatCell.num(st.soc, decimals: -1)
+        case 2:
+            let a = LLBExtraCell.trimmed(st.accPos)
+            if a.isEmpty { return "—" }
+            return a == "0" ? "未上电" : "已上电"
+        case 3:
+            let a = LLBExtraCell.trimmed(st.doorOpen)
+            if a.isEmpty { return "—" }
+            return a == "0" ? "门已关" : "门未关"
+        case 4:
+            let a = LLBExtraCell.trimmed(st.windowOpen)
+            if a.isEmpty { return "—" }
+            return a == "0" ? "窗已关" : "窗未关"
+        case 5:
+            let t = LLBExtraCell.trimmed(trip)
+            return t.isEmpty ? "—" : LLBExtraCell.grouped(t)
+        case 6:
+            let t = LLBExtraCell.trimmed(st.mileage)
+            return t.isEmpty ? "—" : LLBExtraCell.grouped(t)
+        case 7:
+            let parts = st.collectTime.split(separator: " ")
+            if parts.count >= 2 { return String(parts[1]) }
+            return st.collectTime.isEmpty ? "—" : st.collectTime
+        default:
+            return "—"
+        }
+    }
+
+    private var unitText: String {
+        let v = valueText
+        if v == "—" { return "" }
+        switch item.kind {
+        case 0, 5, 6: return "km"
+        case 1: return "%"
+        default: return ""
+        }
+    }
+
+    /// 状态类给颜色：关好 / 已上电绿，没关橙；未上电灰
+    private var valueColor: Color {
+        let v = valueText
+        switch item.kind {
+        case 2:
+            if v == "已上电" { return UI.ok }
+            if v == "未上电" { return UI.dim }
+            return UI.text
+        case 3:
+            if v == "门已关" { return UI.ok }
+            if v == "门未关" { return UI.warn }
+            return UI.text
+        case 4:
+            if v == "窗已关" { return UI.ok }
+            if v == "窗未关" { return UI.warn }
+            return UI.text
+        default:
+            return UI.text
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(item.label)
+                .font(.system(size: 10.5))
+                .foregroundColor(UI.dim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(valueText)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(valueColor)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                if !unitText.isEmpty {
+                    Text(unitText)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(UI.dim)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 主页上的「车辆信息」卡（1.84）：3×3 九项 + 1.86 追加 8 格 + 底部一行预约充电状态，整块可点。
+struct VehicleInfoCard: View {
+    @ObservedObject var llb = LLBStore.shared
+    var onOpen: () -> Void = {}
+
+    private static let columns: [GridItem] = [
+        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
+        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
+        GridItem(.flexible(), spacing: 10, alignment: .topLeading)
+    ]
+
+    /// 1.86：8 个新数据用 4 列（两行正好 8 格）
+    static let columnsExtra: [GridItem] = [
+        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
+        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
+        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
+        GridItem(.flexible(), spacing: 10, alignment: .topLeading)
+    ]
+
+    init(onOpen: @escaping () -> Void = {}) {
+        self.onOpen = onOpen
+    }
+
+    private var trailingText: String {
+        if !llb.configured { return "未连接" }
+        if let st = llb.status, !st.collectTime.isEmpty {
+            return "采集 " + VehicleInfoCard.shortTime(st.collectTime)
+        }
+        return llb.loading ? "读取中" : "点击读取"
+    }
+
+    private var trailingColor: Color {
+        if !llb.configured { return UI.accent }
+        return UI.dim
+    }
+
+    private var reserveText: String {
+        guard let r = llb.reserve else { return "—" }
+        return r.hasReservation ? "每天 \(r.startText)–\(r.endText)" : "未设置"
+    }
+
+    private var reserveColor: Color {
+        if llb.reserve?.hasReservation ?? false { return UI.accent }
+        return UI.dim
+    }
+
+    static func shortTime(_ s: String) -> String {
+        let parts = s.split(separator: " ")
+        if parts.count >= 2 {
+            let t = String(parts[1])
+            return t.count >= 5 ? String(t.prefix(5)) : t
+        }
+        return s
+    }
+
+    var body: some View {
+        Button(action: {
+            Haptic.tap()
+            onOpen()
+        }) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack(spacing: 8) {
+                    Text("车辆信息")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(UI.text)
+                    if llb.loading {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: UI.dim))
+                            .scaleEffect(0.55)
+                            .frame(width: 12, height: 12)
+                    }
+                    Spacer(minLength: 4)
+                    Text(trailingText)
+                        .font(.system(size: 11))
+                        .foregroundColor(trailingColor)
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(UI.dim.opacity(0.55))
+                }
+
+                if llb.configured, let st = llb.status {
+                    LazyVGrid(columns: VehicleInfoCard.columns, alignment: .leading, spacing: 14) {
+                        ForEach(0..<LLBItem.all.count, id: \.self) { i in
+                            LLBStatCell(item: LLBItem.all[i], st: st)
+                        }
+                    }
+                    Rectangle().fill(UI.line).frame(height: 1)
+                    LazyVGrid(columns: VehicleInfoCard.columnsExtra, alignment: .leading, spacing: 14) {
+                        ForEach(0..<LLBExtraItem.all.count, id: \.self) { i in
+                            LLBExtraCell(item: LLBExtraItem.all[i], st: st, trip: llb.yesterdayTrip)
+                        }
+                    }
+                    Rectangle().fill(UI.line).frame(height: 1)
+                    HStack(spacing: 6) {
+                        Text("预约充电")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(UI.text)
+                        Spacer(minLength: 4)
+                        Text(reserveText)
+                            .font(.system(size: 13))
+                            .foregroundColor(reserveColor)
+                    }
+                } else if llb.configured {
+                    Text(llb.note.isEmpty ? "点一下读取车辆信息与预约充电" : llb.note)
+                        .font(.system(size: 12))
+                        .foregroundColor(llb.note.hasPrefix("✗") ? UI.warn : UI.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("点这里填入菱菱邦 Access Token，显示车辆信息与预约充电")
+                        .font(.system(size: 12))
+                        .foregroundColor(UI.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableStyle())
+        .onAppear {
+            llb.refreshIfStale()
+        }
+    }
+}
+
+/// 车辆信息与充电的完整页面（主页弹层 / 设置入口共用）。
+struct VehicleInfoPage: View {
+    @ObservedObject var llb = LLBStore.shared
+    @State private var showReserve = false
+    @State private var showCancel = false
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 16) {
+                if llb.configured {
+                    statusCard
+                    chargeCard
+                    noteLine
+                }
+                LLBAccountCard()
+            }
+            .padding(16)
+            .padding(.bottom, 12)
+            .actionSheet(isPresented: $showCancel) {
+                ActionSheet(title: Text("取消预约充电？"),
+                            message: Text("取消后车辆不再按预约时段充电。"),
+                            buttons: [
+                                .destructive(Text("取消预约")) {
+                                    Haptic.tap()
+                                    llb.cancelReserve { _ in }
+                                },
+                                .cancel(Text("返回"))
+                            ])
+            }
+        }
+        .background(UI.bg.ignoresSafeArea())
+        .onAppear {
+            llb.refreshIfStale()
+        }
+    }
+
+    // MARK: 车辆信息 9 项
+
+    private var statusCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    SectionTitle(text: "车辆信息")
+                    if llb.loading {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: UI.dim))
+                            .scaleEffect(0.55)
+                            .frame(width: 12, height: 12)
+                    }
+                    Spacer(minLength: 4)
+                    Button(action: {
+                        Haptic.tap()
+                        llb.refresh()
+                    }) {
+                        Text(llb.loading ? "读取中…" : "刷新")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(llb.loading ? UI.dim : UI.accent)
+                    }
+                    .disabled(llb.loading)
+                }
+
+                if let st = llb.status {
+                    LazyVGrid(columns: VehicleInfoCard.columnsForPage, alignment: .leading, spacing: 16) {
+                        ForEach(0..<LLBItem.all.count, id: \.self) { i in
+                            LLBStatCell(item: LLBItem.all[i], st: st)
+                        }
+                    }
+                    Rectangle().fill(UI.line).frame(height: 1)
+                    LazyVGrid(columns: VehicleInfoCard.columnsExtra, alignment: .leading, spacing: 14) {
+                        ForEach(0..<LLBExtraItem.all.count, id: \.self) { i in
+                            LLBExtraCell(item: LLBExtraItem.all[i], st: st, trip: llb.yesterdayTrip)
+                        }
+                    }
+                    Text(subline(st))
+                        .font(.system(size: 11))
+                        .foregroundColor(UI.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text(llb.loading ? "正在读取车辆信息…" : (llb.note.isEmpty ? "点右上角「刷新」读取车辆信息" : llb.note))
+                        .font(.system(size: 12))
+                        .foregroundColor(llb.note.hasPrefix("✗") ? UI.warn : UI.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    /// 车名 / 车况 / 采集时间，一行小字（电量 / 续航 / 里程等都在网格里，这里不重复）
+    private func subline(_ st: LLBStatus) -> String {
+        var parts: [String] = []
+        if !st.carName.isEmpty { parts.append(st.carName) }
+        if !st.vehicleStatus.isEmpty { parts.append(st.vehicleStatus) }
+        if !st.collectTime.isEmpty { parts.append("采集 \(st.collectTime)") }
+        return parts.joined(separator: " · ")
+    }
+
+    // MARK: 充电
+
+    private var chargeLine: String {
+        guard let st = llb.status else { return "车辆状态读取中…" }
+        if st.isCharging { return "充电中 · 正在给动力电池充电" }
+        if st.plugState == 1 { return "已插枪 · 未充电" }
+        return "未插枪 · 未充电"
+    }
+
+    private var chargeDot: Color {
+        guard let st = llb.status else { return UI.dim.opacity(0.5) }
+        if st.isCharging { return UI.ok }
+        if st.plugState == 1 { return UI.accent }
+        return UI.dim.opacity(0.65)
+    }
+
+    private var reserveActive: Bool {
+        return llb.reserve?.hasReservation ?? false
+    }
+
+    private var reserveText: String {
+        if let r = llb.reserve {
+            return r.hasReservation ? "每天 \(r.startText) – \(r.endText)" : "未设置"
+        }
+        return llb.loading ? "读取中…" : "未设置"
+    }
+
+    private var chargeCard: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 12) {
+                SectionTitle(text: "充电")
+
+                HStack(spacing: 8) {
+                    Circle().fill(chargeDot).frame(width: 7, height: 7)
+                    Text(chargeLine)
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(UI.text)
+                    Spacer(minLength: 4)
+                }
+
+                Rectangle().fill(UI.line).frame(height: 1)
+
+                Text("预约充电（每日循环）")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(UI.text)
+
+                HStack(spacing: 10) {
+                    Text(reserveText)
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(reserveActive ? UI.accent : UI.dim)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 4)
+                    PillButton(title: "修改",
+                               icon: "clock",
+                               color: UI.accent,
+                               enabled: llb.configured && !llb.reserveBusy) {
+                        showReserve = true
+                    }
+                    .frame(width: 84)
+                    if reserveActive {
+                        PillButton(title: "取消",
+                                   icon: "xmark",
+                                   color: UI.bad,
+                                   enabled: !llb.reserveBusy) {
+                            showCancel = true
+                        }
+                        .frame(width: 84)
+                    }
+                }
+
+                Text("每天在预约时段内充电；设置前请确认车辆已连接充电枪。")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .sheet(isPresented: $showReserve) {
+            ReserveChargeSheet().appTheme()
+        }
+    }
+
+    @ViewBuilder
+    private var noteLine: some View {
+        if !llb.note.isEmpty {
+            Text(llb.note)
+                .font(.system(size: 12))
+                .foregroundColor(llb.note.hasPrefix("✓") ? UI.ok : UI.warn)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 4)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+extension VehicleInfoCard {
+    /// 详情页用：三等分列，单元格更宽
+    static let columnsForPage: [GridItem] = [
+        GridItem(.flexible(), spacing: 12, alignment: .topLeading),
+        GridItem(.flexible(), spacing: 12, alignment: .topLeading),
+        GridItem(.flexible(), spacing: 12, alignment: .topLeading)
+    ]
+}
+
+/// 菱菱邦账号卡：粘贴 / 清除 Access Token。
+struct LLBAccountCard: View {
+    @ObservedObject var llb = LLBStore.shared
+    @State private var draft = ""
+
+    private var draftTrimmed: String {
+        return draft.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionTitle(text: "菱菱邦账号（52Car 渠道）")
+
+                if llb.configured {
+                    HStack(spacing: 8) {
+                        Circle().fill(UI.ok).frame(width: 6, height: 6)
+                        Text("已连接 · Token 只存在本机")
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(UI.text)
+                        Spacer(minLength: 4)
+                        Button("断开") {
+                            Haptic.tap()
+                            llb.setToken("")
+                            draft = ""
+                        }
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(UI.bad)
+                    }
+                    Text("第二账号只用来读车辆信息与预约充电；A 账号、蓝牙、自动开关锁都不受影响，退出 A 账号也不会清掉它。")
+                        .font(.system(size: 11))
+                        .foregroundColor(UI.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Text("在 52Car 里登录菱菱邦账号后，把 Access Token 贴到这里，就能读车辆信息与预约充电。与 A 账号互不影响。")
+                        .font(.system(size: 12))
+                        .foregroundColor(UI.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    TextField("粘贴 Access Token", text: $draft)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundColor(UI.text)
+                        .autocapitalization(.none)
+                        .disableAutocorrection(true)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 9)
+                        .background(
+                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                .fill(UI.cardHi)
+                        )
+
+                    PillButton(title: "保存并读取",
+                               icon: "checkmark.circle",
+                               color: UI.accent,
+                               enabled: !draftTrimmed.isEmpty) {
+                        let t = draftTrimmed
+                        llb.setToken(t)
+                        draft = ""
+                        llb.refresh()
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 主页 / 设置里点开的「车辆信息与充电」整页弹层。
+struct VehicleInfoSheet: View {
+    @Environment(\.presentationMode) private var pm
+
+    var body: some View {
+        NavigationView {
+            VehicleInfoPage()
+                .navigationTitle("车辆信息与充电")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("完成") { pm.wrappedValue.dismiss() }
+                            .font(.system(size: 15))
+                            .foregroundColor(UI.accent)
+                    }
+                }
+        }
+        .navigationViewStyle(.stack)
+        .accentColor(UI.accent)
+        .appTheme()
+    }
+}
+
+/// 设置 → 车辆信息与充电（NavigationLink 推入）。
+struct VehicleInfoSettingsView: View {
+    var body: some View {
+        VehicleInfoPage()
+            .navigationTitle("车辆信息与充电")
+            .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// 预约充电设置弹层：开始 / 结束时间（时:分）+ 保存 / 取消预约。
+struct ReserveChargeSheet: View {
+    @ObservedObject var llb = LLBStore.shared
+    @Environment(\.presentationMode) private var pm
+    @State private var startDate: Date = ReserveChargeSheet.makeDate(0, 0)
+    @State private var endDate: Date = ReserveChargeSheet.makeDate(6, 0)
+    @State private var ready = false
+
+    static func makeDate(_ h: Int, _ m: Int) -> Date {
+        let cal = Calendar.current
+        let now = Date()
+        var c = DateComponents()
+        c.year = cal.component(.year, from: now)
+        c.month = cal.component(.month, from: now)
+        c.day = cal.component(.day, from: now)
+        c.hour = h
+        c.minute = m
+        c.second = 0
+        return cal.date(from: c) ?? now
+    }
+
+    private func hm(_ d: Date) -> (Int, Int) {
+        let cal = Calendar.current
+        return (cal.component(.hour, from: d), cal.component(.minute, from: d))
+    }
+
+    private var startHM: (Int, Int) { return hm(startDate) }
+    private var endHM: (Int, Int) { return hm(endDate) }
+    private var startMin: Int { return startHM.0 * 60 + startHM.1 }
+    private var endMin: Int { return endHM.0 * 60 + endHM.1 }
+    private var valid: Bool { return endMin > startMin }
+
+    private var startTitle: String {
+        return String(format: "%02d:%02d", startHM.0, startHM.1)
+    }
+    private var endTitle: String {
+        return String(format: "%02d:%02d", endHM.0, endHM.1)
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(spacing: 16) {
+                    Card {
+                        VStack(alignment: .leading, spacing: 14) {
+                            SectionTitle(text: "每日循环预约时段")
+
+                            HStack(spacing: 8) {
+                                Text("开始充电")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundColor(UI.text)
+                                Text(startTitle)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .foregroundColor(UI.dim)
+                                Spacer(minLength: 4)
+                                DatePicker("", selection: $startDate, displayedComponents: .hourAndMinute)
+                                    .labelsHidden()
+                                    .environment(\.locale, Locale(identifier: "zh_CN"))
+                            }
+
+                            Divider().background(UI.line)
+
+                            HStack(spacing: 8) {
+                                Text("结束充电")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundColor(UI.text)
+                                Text(endTitle)
+                                    .font(.system(size: 13, design: .monospaced))
+                                    .foregroundColor(UI.dim)
+                                Spacer(minLength: 4)
+                                DatePicker("", selection: $endDate, displayedComponents: .hourAndMinute)
+                                    .labelsHidden()
+                                    .environment(\.locale, Locale(identifier: "zh_CN"))
+                            }
+
+                            if !valid {
+                                Text("结束时间需晚于开始时间")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(UI.warn)
+                            }
+
+                            Text("每天到开始时间自动开始充电、到结束时间停止。开始充电前请确认车辆已连接充电枪。")
+                                .font(.system(size: 11))
+                                .foregroundColor(UI.dim)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        PillButton(title: "取消", icon: "xmark", color: UI.dim) {
+                            pm.wrappedValue.dismiss()
+                        }
+                        PillButton(title: llb.reserveBusy ? "保存中…" : "保存预约",
+                                   icon: "checkmark",
+                                   color: UI.accent,
+                                   enabled: valid && !llb.reserveBusy) {
+                            Haptic.tap()
+                            let sh = startHM.0
+                            let sm = startHM.1
+                            let eh = endHM.0
+                            let em = endHM.1
+                            llb.saveReserve(startHour: sh, startMinute: sm,
+                                            endHour: eh, endMinute: em) { ok in
+                                if ok { pm.wrappedValue.dismiss() }
+                            }
+                        }
+                    }
+
+                    if !llb.note.isEmpty {
+                        Text(llb.note)
+                            .font(.system(size: 12))
+                            .foregroundColor(llb.note.hasPrefix("✓") ? UI.ok : UI.warn)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if llb.reserve?.hasReservation ?? false {
+                        PillButton(title: llb.reserveBusy ? "处理中…" : "取消现有预约",
+                                   icon: "trash",
+                                   color: UI.bad,
+                                   enabled: !llb.reserveBusy) {
+                            Haptic.tap()
+                            llb.cancelReserve { ok in
+                                if ok { pm.wrappedValue.dismiss() }
+                            }
+                        }
+                    }
+                }
+                .padding(16)
+                .padding(.bottom, 12)
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("预约充电")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("关闭") { pm.wrappedValue.dismiss() }
+                        .font(.system(size: 15))
+                        .foregroundColor(UI.accent)
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .accentColor(UI.accent)
+        .appTheme()
+        .onAppear {
+            if !ready {
+                ready = true
+                if let r = llb.reserve, r.hasReservation,
+                   let sh = Int(r.startHour), let sm = Int(r.startMinute),
+                   let eh = Int(r.endHour), let em = Int(r.endMinute) {
+                    startDate = ReserveChargeSheet.makeDate(sh, sm)
+                    endDate = ReserveChargeSheet.makeDate(eh, em)
+                }
+            }
         }
     }
 }
