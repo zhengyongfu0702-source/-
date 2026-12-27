@@ -6602,7 +6602,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2041a"
+    static let buildTag = "b2061a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -9214,6 +9214,9 @@ final class AutoEngine: NSObject, ObservableObject {
         let beforeTdt = car?.tdt ?? 0
         let beforeSdt = car?.sdt ?? 0
         refreshNote = "正在读取最新状态…"
+        // 2.05：点「刷新车辆状态」时两个账号一起刷 —— A 账号走上面的 203100，
+        // B 账号（菱菱邦）顺带读一次车况。没登录 B 账号时 refresh() 内部会跳过。
+        LLBStore.shared.refresh()
         // 1.47 对齐原版：原版「刷新」按钮走的是 `SendAction.queryDevStForce()`
         // = `callAction("actions.device.203100", -1, "")`，就一条查询，没有别的。
         // 1.42~1.46 这里先发 303598 再干等 65 秒回执 —— 实测 303598 根本不会让
@@ -11704,7 +11707,6 @@ struct MainView: View {
                     actionBlock
                     miniBlock
                     llbBlock
-                    autoBlock
                     refreshButton
                     footer
                 }
@@ -12070,61 +12072,6 @@ struct MainView: View {
         .sheet(isPresented: $showLLB) {
             VehicleInfoSheet()
         }
-    }
-
-    // MARK: 自动模式
-
-    private var autoBlock: some View {
-        VStack(spacing: 0) {
-            Rectangle().fill(UI.line).frame(height: 1)
-
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("自动模式")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(UI.text)
-                    Text(e.running
-                         ? (e.connected ? "已连车机 · 信号 \(e.rssi) dBm" : "未连接 · 到车边自动重连")
-                         : "已关闭 · 只能用按钮手动控车")
-                        .font(.system(size: 12))
-                        .foregroundColor(UI.dim)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                }
-                Spacer(minLength: 8)
-                Toggle("", isOn: Binding(
-                    get: { e.running },
-                    set: { on in
-                        if on { e.start() } else { e.stop() }
-                    }
-                ))
-                .labelsHidden()
-                .toggleStyle(SwitchToggleStyle(tint: UI.accent))
-            }
-            .padding(.vertical, 11)
-
-            Rectangle().fill(UI.line).frame(height: 1)
-
-            Button(action: {
-                Haptic.tap()
-                showSettings = true
-            }) {
-                HStack(spacing: 8) {
-                    Text("自动开关与参数")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(UI.text)
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(UI.dim.opacity(0.55))
-                }
-                .padding(.vertical, 11)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(PlainButtonStyle())
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 4)
     }
 
     // MARK: 刷新与页脚
@@ -13603,16 +13550,6 @@ struct VehicleInfoCard: View {
         return UI.dim
     }
 
-    private var reserveText: String {
-        guard let r = llb.reserve else { return "—" }
-        return r.hasReservation ? "每天 \(r.startText)–\(r.endText)" : "未设置"
-    }
-
-    private var reserveColor: Color {
-        if llb.reserve?.hasReservation ?? false { return UI.accent }
-        return UI.dim
-    }
-
     static func shortTime(_ s: String) -> String {
         let parts = s.split(separator: " ")
         if parts.count >= 2 {
@@ -13666,16 +13603,6 @@ struct VehicleInfoCard: View {
                 LLBGrid9(st: st, spacing: 10, colSpacing: 8)
                 Rectangle().fill(UI.line).frame(height: 1)
                 LLBGrid8(st: st, trip: llb.yesterdayTrip, spacing: 10, colSpacing: 8)
-                Rectangle().fill(UI.line).frame(height: 1)
-                HStack(spacing: 6) {
-                    Text("预约充电")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(UI.text)
-                    Spacer(minLength: 4)
-                    Text(reserveText)
-                        .font(.system(size: 13))
-                        .foregroundColor(reserveColor)
-                }
                 // 1.93：刷新结论直接显示在卡片上（「✓ 已是最新（车机采集 15:49:32）」等）
                 if !llb.note.isEmpty {
                     Text(llb.note)
