@@ -4984,8 +4984,15 @@ final class LLBStore: ObservableObject {
     private var lastCharging: Bool?
     /// 1.93：正在自动重新登录（防止失败后连环重试）
     private var relogging = false
-    /// 1.93：后台轮询定时器（仅前台跑，每 15 秒一帧，对齐车机约 10 秒的采集节奏）
+    /// 1.93：后台轮询定时器（仅前台跑；2.03 起节拍跟页面走：车辆信息页 15 秒，其它页面 60 秒）
     private var pollTimer: Timer?
+    /// 2.03：车辆信息页当前是否可见。控制轮询档位：
+    /// - 在车辆信息页：15 秒（车机约 10 秒一帧，详情页要跟手）；
+    /// - 其它页面：60 秒（主页卡片看一眼总览够用，也够触发充电提醒 / 日记 / 估算车速）。
+    /// 与蓝牙、通道模式完全无关 —— 菱菱邦 B 账号是纯网络接口，不看蓝牙连没连、也不管「仅蓝牙」。
+    private var detailVisible = false
+    /// 2.03：当前档位的刷新间隔（秒）
+    private var pollInterval: TimeInterval { detailVisible ? 15 : 60 }
     /// 1.93：上一次 GPS 锚点（算车速用）
     private var lastLat: Double?
     private var lastLng: Double?
@@ -5235,19 +5242,33 @@ final class LLBStore: ObservableObject {
         reloginNote = ""
     }
 
-    /// 页面出现时调：没读过或超过 15 秒就自动读一次
-    /// （1.93：车机约 10 秒一帧，以前 120 秒太旧——和主页轮询对齐）
+    /// 页面出现时调：没读过或超过当前档位间隔就自动读一次
+    /// （1.93：车机约 10 秒一帧，以前 120 秒太旧；2.03：车辆信息页 15 秒，其它页面 60 秒）
     func refreshIfStale() {
         guard configured, !loading else { return }
-        if status != nil, let t = lastFetch, Date().timeIntervalSince(t) < 15 { return }
+        if status != nil, let t = lastFetch, Date().timeIntervalSince(t) < pollInterval { return }
         refresh()
     }
 
-    /// 1.93：前台每 15 秒自动刷新一帧（车机采集约 10 秒一帧、偶发 20 秒同帧）。
+    /// 2.03：车辆信息页 onAppear / onDisappear 调 —— 进入详情页切 15 秒档，离开切回 60 秒档。
+    /// 正在轮询就按新档位重建定时器；在后台（定时器已停）不用管，回前台 `startPolling()` 会按当前档位建。
+    func setDetailVisible(_ on: Bool) {
+        guard detailVisible != on else { return }
+        detailVisible = on
+        if pollTimer != nil {
+            stopPolling()
+            startPolling()
+        }
+    }
+
+    /// 2.03：前台轮询 —— 车辆信息页 15 秒一帧；其它页面 60 秒一帧。
     /// 只在 App 前台跑，进后台由 `SXKCApp` 调 `stopPolling()` 停掉，不偷跑网络。
+    /// 不看蓝牙 / 通道模式：菱菱邦 B 账号和蓝牙无关，只要 App 在前台就按页面档位刷。
     func startPolling() {
-        guard pollTimer == nil else { return }
-        let t = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+        // 已有定时器且档位没变就不重建
+        if let t = pollTimer, abs(t.timeInterval - pollInterval) < 0.5 { return }
+        stopPolling()
+        let t = Timer.scheduledTimer(withTimeInterval: pollInterval, repeats: true) { [weak self] _ in
             guard let self = self else { return }
             guard self.configured, !self.loading else { return }
             self.refresh()
@@ -6581,7 +6602,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2021a"
+    static let buildTag = "b2031a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -13714,7 +13735,12 @@ struct VehicleInfoPage: View {
                 llb.showChargeSheet = false
                 showCharge = true
             }
+            // 2.03：本页是唯一需要 15 秒轮询的地方；离开时 onDisappear 切回 60 秒档
+            llb.setDetailVisible(true)
             llb.refreshIfStale()
+        }
+        .onDisappear {
+            llb.setDetailVisible(false)
         }
         .onChange(of: llb.showChargeSheet) { on in
             if on {
@@ -14617,7 +14643,7 @@ struct ChargeDetailSheet: View {
                     }
 
                     if isCharging {
-                        footnote("充电功率按 电压×电流 估算（车机未直接上报）；剩余时间为车机估算，前台每 15 秒刷新一次。")
+                        footnote("充电功率按 电压×电流 估算（车机未直接上报）；剩余时间为车机估算，车辆信息页每 15 秒刷新一次（其它页面每 60 秒）。")
                     } else {
                         footnote("当前未在充电：充电类型、充电功率、剩余时间不推算；上方电压 / 电流是动力电池实时读数（上电后 DC-DC 工作也会有读数）。")
                     }
@@ -18333,14 +18359,16 @@ struct SXKCApp: App {
                 // 无校验的外部开锁入口 —— 任意 App / 网页都能 open("sxkc://unlock")
                 // 静默解锁车辆。现在 App 不再接受任何外部控车入口。
                 .onAppear {
-                    // 1.93：前台每 15 秒刷一次菱菱邦车况（对齐车机约 10 秒一帧）；没登录时轮询内部会跳过
+                    // 2.03：前台轮询节拍跟页面走 —— 车辆信息页 15 秒，其它页面 60 秒
+                    // （没登录时轮询内部会跳过）。菱菱邦 B 账号是纯网络接口，不看蓝牙 / 通道模式。
                     LLBStore.shared.startPolling()
                 }
                 .onChange(of: phase) { p in
                     // 没有定时器之后，网络兜底就靠这一次「回到前台」。
                     if p == .active {
                         engine.onForeground()
-                        // 1.88：回到前台也顺手刷一次 B 账号车况（有登录才刷，15 秒内不重复）
+                        // 1.88：回到前台也顺手刷一次 B 账号车况（有登录才刷；
+                        // 2.03：门槛随页面档位 —— 车辆信息页 15 秒、其它页面 60 秒）
                         LLBStore.shared.startPolling()
                         LLBStore.shared.refreshIfStale()
                     } else if p == .background {
