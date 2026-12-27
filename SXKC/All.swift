@@ -7,7 +7,7 @@
 //  功能还是旧的」这种最难查的情况。
 //
 //  合并后，整个工程的源码只在这个文件里，上传一次就覆盖全部。
-//  小组件的两个文件不在这里 —— 它们是独立 target，单独上传。
+//  2.01 起小组件已删除，整个工程只有这一个 target。
 //
 //  各段顺序与原文件名一一对应，段落之间用分隔线标出。
 //
@@ -20,7 +20,6 @@ import UIKit
 import UserNotifications
 import CoreBluetooth
 import Combine
-import WidgetKit
 import SwiftUI
 import MapKit
 
@@ -5164,8 +5163,6 @@ final class LLBStore: ObservableObject {
         Store.shared.llbEcoLastKwh = ""
         Store.shared.llbLastCharging = ""
         Store.shared.llbChargeMilestone = 0
-        SharedKit.saveLLB(.empty)
-        WidgetCenter.shared.reloadAllTimelines()
     }
 
     /// 138****1234（只露前 3 后 4）
@@ -5236,8 +5233,6 @@ final class LLBStore: ObservableObject {
         Store.shared.llbLastCharging = ""
         Store.shared.llbChargeMilestone = 0
         reloginNote = ""
-        SharedKit.saveLLB(.empty)
-        WidgetCenter.shared.reloadAllTimelines()
     }
 
     /// 页面出现时调：没读过或超过 15 秒就自动读一次
@@ -5289,9 +5284,6 @@ final class LLBStore: ObservableObject {
                     self.note = "✗ " + err.localizedDescription
                 }
             case .success(let st):
-                // 1.88：车况一到就先写共享区刷小组件，不再等「昨日里程 / 预约」两个接口
-                // 都回来（那两个慢或超时时，小组件会一直空着）。
-                self.pushWidget(st)
                 if !st.vin.isEmpty { Store.shared.llbVin = st.vin }
                 let v = st.vin.isEmpty ? Store.shared.llbVin : st.vin
                 if v.isEmpty {
@@ -5336,7 +5328,6 @@ final class LLBStore: ObservableObject {
             }
         }
         self.note = finalNote
-        pushWidget(st)
         // 1.93：充电全流程提醒 / 里程写日记 / 今日能耗 / GPS 估算车速
         handleCharging(st)
         handleMileageDiary(st)
@@ -5530,43 +5521,11 @@ final class LLBStore: ObservableObject {
         lastLat = lat; lastLng = lng; lastLocT = t
     }
 
-    /// 把最新车况写进 App Group，供「车辆信息」桌面小组件显示。
-    private func pushWidget(_ st: LLBStatus) {
-        var info = SharedKit.LLBInfo()
-        info.carName = st.carName
-        info.health = st.batteryHealth
-        info.remainingEnergy = st.remainingEnergy
-        info.batteryTemp = st.batteryTemp
-        info.motorTemp = st.motorTemp
-        info.invTemp = st.invTemp
-        info.voltage = st.voltage
-        info.lowBatVol = st.lowBatVol
-        info.current = st.current
-        info.charging = st.charging
-        info.soc = st.soc
-        info.range = st.range
-        // 1.93：小组件加锁态 / 上电状态 / 总里程
-        info.locked = st.doorLock
-        info.powerText = st.unifiedPowerText(blePowered: AutoEngine.shared.driveRunning)
-        info.mileage = st.mileage
-        info.updatedAt = Date().timeIntervalSince1970
-        // 1.91：保存后立刻读回来校验（文件 / 偏好哪个通道写成功、解得出才算 ok）。
-        // 设置页诊断行会显示「写入失败」，不用猜。
-        let wrote = SharedKit.saveLLB(info)
-        let back = SharedKit.loadLLB()
-        let ok = wrote && back.updatedAt >= info.updatedAt
-        lastWidgetWriteOK = ok
-        // 主线程立刻 reload 一次，0.4 秒后再补一次（防止 WidgetKit 合并刷新时读到半截）
-        DispatchQueue.main.async {
-            WidgetCenter.shared.reloadAllTimelines()
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
-            WidgetCenter.shared.reloadAllTimelines()
-        }
-    }
-
-    /// 1.88：最近一次写小组件共享区是否成功（诊断用）
-    private(set) var lastWidgetWriteOK: Bool?
+    // 2.01：小组件已删除。原来的 `pushWidget(_:)`（把车况写进 App Group 供
+    // 「车辆信息」桌面小组件显示）与 `lastWidgetWriteOK` 诊断位一起拿掉了。
+    // 顺带解决了一个老问题：它每 15 秒要调 4 次 `WidgetCenter.reloadAllTimelines()`
+    // （refresh 里一次 + commit 里一次，每次又 reload 两遍），早就把 WidgetKit
+    // 的每日刷新预算刷爆了 —— 表现就是小组件长期停在旧数据上，而 App 里毫无提示。
 
     /// 只重读预约设置（保存 / 取消之后调）
     func refreshReserve() {
@@ -6622,7 +6581,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1163a"
+    static let buildTag = "b2021a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -6669,12 +6628,6 @@ final class AutoEngine: NSObject, ObservableObject {
 
     /// 「距车 8 米（误差 ±5 米）」这类文案
     @Published var distText = ""
-    /// 距离数值（米），<0 表示未知。
-    /// 界面用 `distText`，小组件要的是数值（它自己排版），所以两个都留一份。
-    private var lastDistM: Double = -1
-    /// 小组件推送节流用：距离每走几米就变一次，没必要每次都惊动它
-    private var lastPushAt: TimeInterval = 0
-    private var lastPushDist: Double = -999
     /// 定位授权 / 模式说明
     @Published var locText = ""
     /// 这一拍是不是用「定位」判的（界面上标「定位 / 蓝牙」）
@@ -7674,8 +7627,6 @@ final class AutoEngine: NSObject, ObservableObject {
             // 距离必须跟着一起清掉：定位停了之后这个数不会再更新，
             // 留着「距车 320 米」比留一个空格更糟。
             distText = ""
-            lastDistM = -1
-            pushWidget(force: true)
         }
         guard loc.running else { return }
         loc.stop()
@@ -7694,7 +7645,6 @@ final class AutoEngine: NSObject, ObservableObject {
     private func updateDistText(_ g: Geo.St) {
         var t: String
         let valid = g.carValid && g.phoneValid && !g.dist.isNaN
-        lastDistM = valid ? g.dist : -1
         if valid {
             t = Geo.distanceText(g.dist) + String(format: "（误差 ±%.0f 米）", max(0, g.phoneAcc))
         } else if !loc.authorized {
@@ -7709,46 +7659,16 @@ final class AutoEngine: NSObject, ObservableObject {
         if t != distText { distText = t }
         let lt = loc.statusText
         if lt != locText { locText = lt }
-        // 距离变了，小组件上的「距车 42 米」也要跟着变
-        pushWidget()
     }
 
-    // MARK: 小组件
-
-    /// 把当前状态写进 App Group，并让小组件重新读一次。
-    ///
-    /// 小组件是**另一个进程**，它不能自己连蓝牙 —— iOS 不给 Widget 长连 BLE 的机会，
-    /// 而这台车机平时不广播，不主动连根本扫不到。所以「锁没锁、多远」这两个值
-    /// 只能由主 App 写下来、小组件读出去。
-    ///
-    /// 主 App 没在跑的时候，小组件就停在最后一次快照上，界面上会标「x 分钟前」，
-    /// 不让它假装是实时的 —— 一个停在旧数据的「已锁车」，比一个明写「未知」的更危险。
-    ///
-    /// 距离几乎每帧都在变，所以这里节流：走够 5 米、或者过了 20 秒才推一次；
-    /// 锁车状态、连接状态这类关键变化用 `force: true` 立刻推。
-    func pushWidget(force: Bool = false) {
-        let now = Date().timeIntervalSince1970
-        if !force, now - lastPushAt < 20, abs(lastDistM - lastPushDist) < 5 { return }
-        lastPushAt = now
-        lastPushDist = lastDistM
-        // 1.81：小组件与主页大字同口径 —— 行驶中设防位恒 0，
-        // 直接写 raw armed 会让主界面「已锁车」、桌面小组件「未锁车」。
-        let effArmed = driveRunning ? !driveUnlocked : armed
-        let effKnown = armedKnown || driveRunning
-        let s = SharedKit.Snapshot(armed: effArmed,
-                                   armedKnown: effKnown,
-                                   connected: connected,
-                                   distance: lastDistM,
-                                   updatedAt: now,
-                                   lastResult: lastResult)
-        SharedKit.save(s)
-        WidgetCenter.shared.reloadAllTimelines()
-    }
+    // 2.01：小组件已删除。原来的 `pushWidget(force:)`（写 App Group 快照 +
+    // `WidgetCenter.reloadAllTimelines()`）连同 `SharedKit.swift` 一起拿掉了 ——
+    // 没有第二个进程要读这份快照，写它只是白耗电、白刷 WidgetKit 的每日刷新预算。
 
     /// 定位更新回调。前台每移动几米一次；后台模式下由系统唤醒 App 时也会来。
     ///
     /// 1.25 起加了节流：定位一秒能来好几个点，而完整的 `evaluate` 要建 geo、算距离、
-    /// 推小组件、跑一遍核实。每个点都跑等于拿几十次重复计算换一个不会变的结论 ——
+    /// 跑一遍核实。每个点都跑等于拿几十次重复计算换一个不会变的结论 ——
     /// 卡顿和发热有一半来自这里。现在只在「距离明显变了（20 米）」或者
     /// 「过了 20 秒」时才真的判一次。
     private func onLocUpdate() {
@@ -10097,9 +10017,6 @@ final class AutoEngine: NSObject, ObservableObject {
         // 人就在眼前，退避从头算：这一下很可能就能连上，没必要还压着 5 分钟
         reconnectFails = 0
         nextReconnectAt = 0
-        // 每次回前台先刷一次小组件：用户很可能是在桌面上看了一眼小组件、
-        // 觉得不对才点开 App 的，这时候界面上的数必须和桌面上的对齐。
-        pushWidget(force: true)
 
         // 回前台不再无条件发请求。用户反复切进切出（看一眼、回条消息、再切回来）
         // 时，原来那版等于把网络轮询又加了回来 —— 见 Power.statusMinGapMs。
@@ -10361,8 +10278,6 @@ extension AutoEngine: BleCentralDelegate {
 
     func bleConnected(_ b: BleCentral, _ c: Bool) {
         connected = c
-        // 连着还是断着，小组件上要能一眼看出来（断连时整个状态会转灰）
-        pushWidget(force: true)
         if c {
             reconnectFails = 0
             nextReconnectAt = 0
@@ -10545,8 +10460,6 @@ extension AutoEngine: BleCentralDelegate {
     /// 改「车锁状态」的唯一入口。状态帧和网络查询都必须走这里，
     /// 否则两条路各改各的，自锁抑制就只在一半路径上生效——人站车旁车会被自己弹开。
     private func applyArmed(_ a: Bool) {
-        let wasKnown = armedKnown
-        let wasArmed = armed
         let prev = armedKnown ? armed : a
         // 1.99：READY 原地（充电/等人，车没熄火）阶段，云端或蓝牙报「已锁」→ 记一笔。
         // 之后回到车边时，即使车机设防位（0x20）被固定清 0，也按「已锁」允许自动开锁。
@@ -10590,8 +10503,6 @@ extension AutoEngine: BleCentralDelegate {
                 log("车辆刚上锁（人还在车旁或手机落在车里）→ \(store.selfUnlockSec) 秒后判断，信号没走弱才开一次（基准 \(base)）")
             }
         }
-        // 锁车状态变了必须立刻让小组件知道；没变就走节流，别每 3 秒推一次
-        pushWidget(force: !wasKnown || wasArmed != a)
     }
 
     /// 1.68：10 秒连接超时。连续超时按 30 / 60 / 120 / 240 秒冷却，避免人在远处反复空等。
@@ -12590,16 +12501,11 @@ struct SettingsView: View {
                     }
                     .buttonStyle(PlainButtonStyle())
                     hairline
-                    NavigationLink(destination: DiaryView().environmentObject(e)) {
+                    // 2.02：使用日记与运行日志原本是两行 —— 它是同一份日志的两种视图，合成一页
+                    NavigationLink(destination: DiaryLogsView().environmentObject(e)) {
                         NavRow(icon: "book.closed",
-                               title: "使用日记",
-                               value: "给 AI 分析")
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                    hairline
-                    NavigationLink(destination: LogSettingsView().environmentObject(e)) {
-                        NavRow(icon: "doc.text",
-                               title: "运行日志", value: "\(e.logs.count) 条")
+                               title: "使用日记与运行日志",
+                               value: "给 AI 分析 · \(e.logs.count) 条")
                     }
                     .buttonStyle(PlainButtonStyle())
                     hairline
@@ -12617,10 +12523,11 @@ struct SettingsView: View {
                     .buttonStyle(PlainButtonStyle())
                     hairline
                     // 1.84：B 账号（菱菱邦 / 52Car 渠道）：车辆信息 9 项 + 预约充电
+                    // 2.02：菱菱邦账号的登录 / 切换统一收在这一页里；账号与版本只管五菱控车 A 账号
                     NavigationLink(destination: VehicleInfoSettingsView()) {
                         NavRow(icon: "bolt.car",
                                title: "车辆信息与充电",
-                               value: llb.configured ? "菱菱邦 · 已连接" : "未设置")
+                               value: llb.configured ? "菱菱邦 · 已连接" : "菱菱邦 · 未设置")
                     }
                     .buttonStyle(PlainButtonStyle())
                     hairline
@@ -12821,6 +12728,8 @@ struct StatsSettingsView: View {
 
 struct LogSettingsView: View {
     @EnvironmentObject var e: AutoEngine
+    /// 2.02：嵌在「使用日记与运行日志」合并页里时为 true
+    var embedded: Bool = false
 
     private var lines: [String] {
         return Array(e.logs.suffix(200))
@@ -12850,7 +12759,8 @@ struct LogSettingsView: View {
                     .font(.system(size: 11))
                     .foregroundColor(UI.dim)
                 Spacer()
-                Button("清空日志") {
+                // 2.02：只清内存里的实时日志，落盘记录（日记的来源）要清得去「诊断 → 删除落盘日志文件」
+                Button("清空显示") {
                     e.clearLog()
                 }
                 .font(.system(size: 13, weight: .medium))
@@ -12861,7 +12771,7 @@ struct LogSettingsView: View {
             .background(UI.card)
         }
         .background(UI.bg.ignoresSafeArea())
-        .navigationTitle("运行日志")
+        .navigationTitle(embedded ? "使用日记与运行日志" : "运行日志")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -12878,52 +12788,15 @@ struct LogSettingsView: View {
 
 struct AccountSettingsView: View {
     @EnvironmentObject var e: AutoEngine
-    @ObservedObject var llb = LLBStore.shared
     @State private var showLogout = false
     @State private var showAmapKey = false
-    /// 1.96：菱菱邦账号槽（账号一~账号四）
-    @State private var slots: [LLBSlot] = Store.shared.llbSlots
-    @State private var editingSlot: LLBSlot?
-    @State private var switchingId = 0
-
-    /// 读最新槽位；若「当前槽」和本机手机号 / 登录态已经对不上就清掉当前标记
-    private func reloadSlots() {
-        let arr = Store.shared.llbSlots
-        slots = arr
-        let aid = Store.shared.llbActiveSlot
-        if aid != 0 {
-            let m = Store.shared.llbMobile
-            let ok = llb.configured && arr.contains(where: { $0.id == aid && $0.mobile == m })
-            if !ok { Store.shared.llbActiveSlot = 0 }
-        }
-    }
-
-    private func isActiveSlot(_ s: LLBSlot) -> Bool {
-        return llb.configured && Store.shared.llbActiveSlot == s.id
-            && Store.shared.llbMobile == s.mobile
-    }
-
-    private func switchTo(_ s: LLBSlot) {
-        guard !llb.loggingIn else { return }
-        if Keychain.get(Keychain.slotPasswordKey(s.id)).isEmpty {
-            // 密码没存（比如清过）→ 直接打开编辑让用户补一次
-            editingSlot = s
-            return
-        }
-        switchingId = s.id
-        llb.loginError = ""
-        llb.switchToSlot(id: s.id) { _ in
-            switchingId = 0
-            reloadSlots()
-        }
-    }
 
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
                 Card {
                     VStack(alignment: .leading, spacing: 12) {
-                        SectionTitle(text: "账号")
+                        SectionTitle(text: "五菱控车账号")
 
                         HStack(alignment: .center) {
                             Text(e.accountText.isEmpty ? "未登录" : e.accountText)
@@ -12948,36 +12821,12 @@ struct AccountSettingsView: View {
                         Text("换账号请先退出登录。已记住的车机会保留，不用重新配对。")
                             .font(.system(size: 11))
                             .foregroundColor(UI.dim)
-                    }
-                }
-
-                // 1.96：菱菱邦（B 账号）多账号槽位：账号一 / 账号二…点一下切换，不用重输密码
-                Card {
-                    VStack(alignment: .leading, spacing: 10) {
-                        SectionTitle(text: "菱菱邦账号切换")
-
-                        Text("把常用账号存成「账号一 / 账号二」，换车时点「切换」即可，不用再输手机号和密码。")
-                            .font(.system(size: 11))
-                            .foregroundColor(UI.dim)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        VStack(spacing: 0) {
-                            ForEach(slots) { s in
-                                if s.id != slots.first?.id {
-                                    Rectangle().fill(UI.line).frame(height: 1)
-                                }
-                                slotRow(s)
-                            }
-                        }
-
-                        if !llb.loginError.isEmpty {
-                            Text("✗ " + llb.loginError)
-                                .font(.system(size: 11))
-                                .foregroundColor(UI.warn)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Text("只切菱菱邦 B 账号（车辆信息 / 充电 / 预约）；A 账号（五菱控车）、蓝牙车机、自动开关锁都不受影响。密码只存系统 Keychain，不写日志。")
+                        // 2.02：把两个账号体系说清楚，避免把菱菱邦账号当成控车 / 蓝牙账号
+                        Text("这里只管五菱控车（A 账号）：蓝牙车机、自动开关锁、远程控车都用它。"
+                            + "菱菱邦账号（只看车辆信息 / 充电 / 预约，没有蓝牙功能）是另一套，"
+                            + "在「设置 → 车辆信息与充电」里单独登录和切换，两边互不影响。")
                             .font(.system(size: 11))
                             .foregroundColor(UI.dim)
                             .fixedSize(horizontal: false, vertical: true)
@@ -13053,11 +12902,6 @@ struct AccountSettingsView: View {
         .background(UI.bg.ignoresSafeArea())
         .navigationTitle("账号与版本")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { reloadSlots() }
-        .onChange(of: llb.token) { _ in reloadSlots() }
-        .sheet(item: $editingSlot) { s in
-            LLBSlotEditView(slot: s, onSaved: { reloadSlots() })
-        }
         .actionSheet(isPresented: $showLogout) {
             ActionSheet(
                 title: Text("退出登录"),
@@ -13068,6 +12912,92 @@ struct AccountSettingsView: View {
                     .cancel(Text("取消"))
                 ]
             )
+        }
+    }
+}
+
+// MARK: - 菱菱邦账号切换（2.02 从「账号与版本」移到这里，和车辆信息放一起）
+
+/// 菱菱邦（B 账号）多账号槽位：账号一 / 账号二…点一下切换，不用重输密码。
+///
+/// 2.02 从「设置 → 账号与版本」挪到「设置 → 车辆信息与充电」里：
+/// 菱菱邦是另一套账号体系（只读车况 / 充电 / 预约，**没有蓝牙与控车**），
+/// 不能和五菱控车 A 账号（蓝牙车机、自动开关锁）混在同一个账号页里；
+/// 之前「账号与版本」和「车辆信息与充电」两处都能配菱菱邦账号，也重复了。
+struct LLBSlotManagerCard: View {
+    @ObservedObject var llb = LLBStore.shared
+    @State private var slots: [LLBSlot] = Store.shared.llbSlots
+    @State private var editingSlot: LLBSlot?
+    @State private var switchingId = 0
+
+    /// 读最新槽位；若「当前槽」和本机手机号 / 登录态已经对不上就清掉当前标记
+    private func reloadSlots() {
+        let arr = Store.shared.llbSlots
+        slots = arr
+        let aid = Store.shared.llbActiveSlot
+        if aid != 0 {
+            let m = Store.shared.llbMobile
+            let ok = llb.configured && arr.contains(where: { $0.id == aid && $0.mobile == m })
+            if !ok { Store.shared.llbActiveSlot = 0 }
+        }
+    }
+
+    private func isActiveSlot(_ s: LLBSlot) -> Bool {
+        return llb.configured && Store.shared.llbActiveSlot == s.id
+            && Store.shared.llbMobile == s.mobile
+    }
+
+    private func switchTo(_ s: LLBSlot) {
+        guard !llb.loggingIn else { return }
+        if Keychain.get(Keychain.slotPasswordKey(s.id)).isEmpty {
+            // 密码没存（比如清过）→ 直接打开编辑让用户补一次
+            editingSlot = s
+            return
+        }
+        switchingId = s.id
+        llb.loginError = ""
+        llb.switchToSlot(id: s.id) { _ in
+            switchingId = 0
+            reloadSlots()
+        }
+    }
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                SectionTitle(text: "菱菱邦账号切换")
+
+                Text("把常用账号存成「账号一 / 账号二」，换车时点「切换」即可，不用再输手机号和密码。")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                VStack(spacing: 0) {
+                    ForEach(slots) { s in
+                        if s.id != slots.first?.id {
+                            Rectangle().fill(UI.line).frame(height: 1)
+                        }
+                        slotRow(s)
+                    }
+                }
+
+                if !llb.loginError.isEmpty {
+                    Text("✗ " + llb.loginError)
+                        .font(.system(size: 11))
+                        .foregroundColor(UI.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Text("菱菱邦账号只用于车辆信息 / 充电 / 预约，没有蓝牙、不能开锁锁车；五菱控车 A 账号、蓝牙车机、自动开关锁都和它无关，在「账号与版本」里单独管。密码只存系统 Keychain，不写日志。")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onAppear { reloadSlots() }
+        .onChange(of: llb.token) { _ in reloadSlots() }
+        .sheet(item: $editingSlot) { s in
+            LLBSlotEditView(slot: s, onSaved: { reloadSlots() })
         }
     }
 
@@ -13202,7 +13132,7 @@ struct LLBSlotEditView: View {
                 Card {
                     VStack(alignment: .leading, spacing: 12) {
                         SectionTitle(text: "保存菱菱邦账号")
-                        Text("这里的手机号 + 密码就是菱菱邦（车辆信息 / 充电 / 预约）用的那个账号。")
+                        Text("这里的手机号 + 密码就是菱菱邦（车辆信息 / 充电 / 预约）用的那个账号；它没有蓝牙与控车功能，和五菱控车 A 账号互不相干。")
                             .font(.system(size: 11))
                             .foregroundColor(UI.dim)
                             .fixedSize(horizontal: false, vertical: true)
@@ -13754,10 +13684,10 @@ struct VehicleInfoPage: View {
                     noteLine
                     profileCard
                 }
+                // 2.02：菱菱邦账号槽从这里管（登录卡 + 槽位卡同在一页），
+                // 不再放在「账号与版本」里和五菱控车 A 账号混在一起。
                 LLBAccountCard()
-                if llb.configured {
-                    widgetDiag
-                }
+                LLBSlotManagerCard()
             }
             .padding(16)
             .padding(.bottom, 12)
@@ -13794,37 +13724,8 @@ struct VehicleInfoPage: View {
         }
     }
 
-    // MARK: 1.88 小组件共享区诊断
-
-    /// 主 App 自己从 App Group 读回来的车况共享数据：
-    /// - 「已写入 14:32:05 · 健康度 93%」= App 侧写/读都正常，小组件还空就是 Widget 端没刷新到；
-    /// - 「还没写入」= 车况还没成功写进共享区（刷新一次车况会自动写）。
-    private var widgetDiag: some View {
-        let info = SharedKit.loadLLB()
-        let d = SharedKit.llbDiag()
-        let has = info.updatedAt > 0
-        let f = DateFormatter()
-        f.locale = Locale(identifier: "zh_CN")
-        f.dateFormat = "HH:mm:ss"
-        let t = has ? f.string(from: Date(timeIntervalSince1970: info.updatedAt)) : "--"
-        var txt = has ? "小组件共享区：已写入 " + t : "小组件共享区：还没写入（刷新一次车况后自动写入）"
-        if has && !info.health.isEmpty { txt += " · 健康度 " + info.health + "%" }
-        // 1.91：文件 / 偏好两条通道各自的状态，排查时一眼看到卡在哪
-        txt += " · 容器\(d.container ? "✓" : "✗") 文件\(d.fileBytes > 0 ? "✓" : "✗") 偏好\(d.defaultsBytes > 0 ? "✓" : "✗")"
-        if llb.lastWidgetWriteOK == false { txt += " · 写入失败" }
-        return HStack(spacing: 6) {
-            Image(systemName: has ? "checkmark.circle.fill" : "exclamationmark.circle")
-                .font(.system(size: 11))
-                .foregroundColor(has ? UI.ok : UI.warn)
-            Text(txt)
-                .font(.system(size: 11))
-                .foregroundColor(UI.dim)
-                .fixedSize(horizontal: false, vertical: true)
-                .lineLimit(3)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 4)
-    }
+    // 2.01：小组件已删除，「小组件共享区诊断」那一行（容器 / 文件 / 偏好三个通道
+    // 各自通不通）也随之拿掉 —— 没有第二个进程要读这份数据，诊断它没有意义。
 
     // MARK: 车辆信息 9 项
 
@@ -14165,8 +14066,8 @@ struct LLBAccountCard: View {
                 .font(.system(size: 11))
                 .foregroundColor(UI.dim)
                 .fixedSize(horizontal: false, vertical: true)
-            // 1.96：多账号槽位入口提示
-            Text("要换车看车况？先在「设置 → 账号与版本 → 菱菱邦账号切换」保存账号一 / 账号二，之后点一下就切；「断开」只断当前登录，已保存的账号槽不会删。")
+            // 2.02：多账号槽位就在本页下面
+            Text("要换车看车况？在下方「菱菱邦账号切换」保存账号一 / 账号二，之后点一下就切；「断开」只断当前登录，已保存的账号槽不会删。")
                 .font(.system(size: 11))
                 .foregroundColor(UI.dim)
                 .fixedSize(horizontal: false, vertical: true)
@@ -17880,9 +17781,11 @@ struct DiagView: View {
 /// 1.67：使用日记页。
 ///
 /// 把落盘运行日志整理成「关键事件 + 原始日志」，一键复制或分享成 txt 给 AI 分析。
-/// 入口：设置 → 更多 → 使用日记。
+/// 入口：设置 → 更多 → 使用日记与运行日志。
 struct DiaryView: View {
     @EnvironmentObject var e: AutoEngine
+    /// 2.02：嵌在「使用日记与运行日志」合并页里时为 true（不再单独改导航标题）
+    var embedded: Bool = false
 
     /// 1 = 今天 / 7 / 30 / 0 = 全部（1.68 起默认全部，长期记录不限时间）
     @State private var span = 0
@@ -17911,7 +17814,7 @@ struct DiaryView: View {
             .padding(.bottom, 30)
         }
         .background(UI.bg.ignoresSafeArea())
-        .navigationTitle("使用日记")
+        .navigationTitle(embedded ? "使用日记与运行日志" : "使用日记")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { reload() }
         .onChange(of: span) { _ in reload() }
@@ -18148,12 +18051,43 @@ struct DiaryView: View {
     }
 
     private var footerNote: some View {
-        Text("日记自动从长期运行日志整理，按月保存在本机、不设时间上限，不额外耗电、不联网。每次操作车辆或修改设置后重新进入本页就能看到新记录；只有「运行日志 → 删除落盘日志」才会清空。")
+        Text("日记自动从长期运行日志整理，按月保存在本机、不设时间上限，不额外耗电、不联网。每次操作车辆或修改设置后重新进入本页就能看到新记录；只有「诊断 → 删除落盘日志文件」才会清空落盘记录（本页的日记和运行日志会一起清空）。")
             .font(.system(size: 11))
             .foregroundColor(UI.dim)
             .lineSpacing(2)
             .padding(.top, 14)
             .padding(.horizontal, 2)
+    }
+}
+
+/// 2.02：使用日记 + 运行日志合并页。
+///
+/// 两者本来就是同一份落盘日志的两种视图（日记是整理后的关键事件，运行日志是原始行），
+/// 之前设置里占两行入口，现在合成一页，顶部用分段切换。
+struct DiaryLogsView: View {
+    @EnvironmentObject var e: AutoEngine
+    @State private var tab = 0
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: $tab) {
+                Text("使用日记").tag(0)
+                Text("运行日志").tag(1)
+            }
+            .pickerStyle(SegmentedPickerStyle())
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 6)
+
+            if tab == 0 {
+                DiaryView(embedded: true)
+            } else {
+                LogSettingsView(embedded: true)
+            }
+        }
+        .background(UI.bg.ignoresSafeArea())
+        .navigationTitle("使用日记与运行日志")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
@@ -18394,26 +18328,10 @@ struct SXKCApp: App {
             RootView()
                 .environmentObject(engine)
                 .preferredColorScheme((ThemeMode(rawValue: themeMode) ?? .system).scheme)
-                .onOpenURL { url in
-                    // 小组件上的「开锁 / 锁车」按钮走这里。
-                    //
-                    // 小组件是独立进程，没有蓝牙会话，也没法长连车机 —— 所以它
-                    // 只能把 App 拉起来，由 App 去下发真正的指令。用户看到的
-                    // 效果是「点一下小组件 → App 打开 → 车开了」，多这一跳没法省。
-                    guard url.scheme == "sxkc" else { return }
-                    switch url.host {
-                    case "unlock":
-                        engine.manual(unlock: true)
-                    case "lock":
-                        engine.manual(unlock: false)
-                    case "open":
-                        // 1.88：点「车辆信息」小组件进来：立刻刷新一次 B 账号车况
-                        //（读完会写共享区并重新加载小组件，空态能马上变成数据）
-                        LLBStore.shared.refresh()
-                    default:
-                        break
-                    }
-                }
+                // 2.01：`onOpenURL`（sxkc://unlock|lock|open）已删除。
+                // 那个 scheme 原本只服务小组件按钮；小组件删掉后它成了一个
+                // 无校验的外部开锁入口 —— 任意 App / 网页都能 open("sxkc://unlock")
+                // 静默解锁车辆。现在 App 不再接受任何外部控车入口。
                 .onAppear {
                     // 1.93：前台每 15 秒刷一次菱菱邦车况（对齐车机约 10 秒一帧）；没登录时轮询内部会跳过
                     LLBStore.shared.startPolling()
@@ -18422,8 +18340,7 @@ struct SXKCApp: App {
                     // 没有定时器之后，网络兜底就靠这一次「回到前台」。
                     if p == .active {
                         engine.onForeground()
-                        // 1.88：回到前台也顺手刷一次 B 账号车况（有登录才刷，15 秒内不重复），
-                        // 保证「车辆信息」小组件的数据是最新的。
+                        // 1.88：回到前台也顺手刷一次 B 账号车况（有登录才刷，15 秒内不重复）
                         LLBStore.shared.startPolling()
                         LLBStore.shared.refreshIfStale()
                     } else if p == .background {
