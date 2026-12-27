@@ -110,51 +110,25 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             build
 
-      # 未签名构建不会把 entitlements 打进 .app，而小组件读主 App 的数据
-      # 完全依赖 App Group —— 没有它，小组件永远是「状态未知」。
-      # 所以这里手动把权限文件写进 .app 和 .appex，TrollStore 安装时
-      # 会用包内的 entitlements.plist 做 ldid 伪签名。
-      - name: 注入 App Group 权限
+      # 2.01：小组件已删除，不再需要 App Group，也就没有「注入 entitlements」
+      # 这一步了。原来这里会强制检查 PlugIns/SXKCWidget.appex 存在，不存在直接
+      # exit 1 —— 小组件删掉后必须把这一步一起去掉，否则构建必挂。
+      - name: 检查包结构
         run: |
           APP="build/Build/Products/Release-iphoneos/SXKC.app"
-          EXT="$APP/PlugIns/SXKCWidget.appex"
 
           echo "==== 包结构 ===="
           ls -la "$APP"
-          echo "---- PlugIns ----"
-          ls -la "$APP/PlugIns" || true
+          if [ -d "$APP/PlugIns" ]; then
+            echo "---- PlugIns（2.01 起应该没有这个目录）----"
+            ls -la "$APP/PlugIns" || true
+          fi
 
-          if [ ! -d "$EXT" ]; then
-            echo "::error::没找到小组件扩展 $EXT —— 扩展没被嵌进 PlugIns"
+          if [ ! -f "$APP/SXKC" ]; then
+            echo "::error::没找到可执行文件 $APP/SXKC"
             find "$APP" -maxdepth 3 | head -60
             exit 1
           fi
-
-          # 用 printf 逐行写，避免 heredoc 把 YAML 的缩进一起写进 XML
-          # （<?xml 前面不能有空格，否则 plist 直接解析失败）
-          mkplist() {
-            printf '%s\n' \
-              '<?xml version="1.0" encoding="UTF-8"?>' \
-              '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
-              '<plist version="1.0">' \
-              '<dict>' \
-              '  <key>application-identifier</key>' \
-              "  <string>$1</string>" \
-              '  <key>com.apple.security.application-groups</key>' \
-              '  <array>' \
-              '    <string>group.cn.sxkc.lite</string>' \
-              '  </array>' \
-              '</dict>' \
-              '</plist>' > "$2"
-          }
-
-          mkplist cn.sxkc.lite "$APP/entitlements.plist"
-          mkplist cn.sxkc.lite.widget "$EXT/entitlements.plist"
-
-          echo "==== 主 App 权限 ===="
-          /usr/libexec/PlistBuddy -c "Print" "$APP/entitlements.plist"
-          echo "==== 扩展 Info.plist 的 NSExtension ===="
-          /usr/libexec/PlistBuddy -c "Print :NSExtension" "$EXT/Info.plist"
 
       # 把和图标有关的三件事都摊开印在日志里：
       # 资源有没有编出 Assets.car、Info.plist 有没有指到它、显示名和版本对不对。
@@ -200,7 +174,7 @@ jobs:
       - name: 打包成 ipa
         run: |
           APP="build/Build/Products/Release-iphoneos/SXKC.app"
-          ls -la "$APP" "$APP/PlugIns"
+          ls -la "$APP"
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP" Payload/
