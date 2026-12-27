@@ -321,21 +321,28 @@ struct SXWidget: Widget {
 struct LLBEntry: TimelineEntry {
     let date: Date
     let info: SharedKit.LLBInfo
+    /// 1.91：车况读数还没同步到时的兜底内容（旧「开关锁与距离」快照）
+    let snap: SharedKit.Snapshot
 }
 
 struct LLBProvider: TimelineProvider {
 
     func placeholder(in context: Context) -> LLBEntry {
-        LLBEntry(date: Date(), info: SharedKit.LLBInfo.sample)
+        LLBEntry(date: Date(), info: SharedKit.LLBInfo.sample,
+                 snap: SharedKit.Snapshot(armed: true, armedKnown: true,
+                                          connected: true, distance: 42,
+                                          updatedAt: Date().timeIntervalSince1970,
+                                          lastResult: ""))
     }
 
     func getSnapshot(in context: Context, completion: @escaping (LLBEntry) -> Void) {
-        completion(LLBEntry(date: Date(), info: SharedKit.loadLLB()))
+        completion(LLBEntry(date: Date(), info: SharedKit.loadLLB(),
+                            snap: SharedKit.load()))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<LLBEntry>) -> Void) {
         let info = SharedKit.loadLLB()
-        let e = LLBEntry(date: Date(), info: info)
+        let e = LLBEntry(date: Date(), info: info, snap: SharedKit.load())
         // 1.88：还没数据时 2 分钟后再读一次（刚登录 / 刚刷新很快能看到，不用等 15 分钟）；
         // 有数据后 15 分钟兜底。真正让小组件变新的还是主 App 每次读到车况的 reload。
         let gap: TimeInterval = info.updatedAt > 0 ? 15 * 60 : 2 * 60
@@ -354,6 +361,8 @@ struct LLBWidgetView: View {
 
     private var info: SharedKit.LLBInfo { entry.info }
     private var hasData: Bool { info.updatedAt > 0 }
+    private var snap: SharedKit.Snapshot { entry.snap }
+    private var hasSnap: Bool { snap.updatedAt > 0 && snap.armedKnown }
 
     private let ink = Color(UIColor.label)
     private let dim = Color(UIColor.secondaryLabel)
@@ -394,6 +403,9 @@ struct LLBWidgetView: View {
         Group {
             if hasData {
                 content
+            } else if hasSnap {
+                // 1.91：车况还没同步到时先显示锁车/距离快照，不再是一张只有提示语的空卡
+                snapshotFallback
             } else {
                 emptyView
             }
@@ -401,6 +413,54 @@ struct LLBWidgetView: View {
         .widgetBackground(Color(UIColor.systemBackground))
         // 1.88：点小组件打开 App 刷新车况（没数据时也方便直接去刷新）
         .widgetURL(SharedKit.openURL)
+    }
+
+    /// 1.91：车况读数缺失时的兜底——显示旧「开关锁与距离」快照（那条通道一直正常）。
+    private var snapshotFallback: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Text("五菱控车")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(dim)
+                Spacer(minLength: 4)
+                Circle()
+                    .fill(snap.armed ? cGreen : cOrange)
+                    .frame(width: 7, height: 7)
+                Text(snap.armed ? "已锁车" : "未锁车")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(snap.armed ? cGreen : cOrange)
+                    .lineLimit(1)
+            }
+            .frame(height: 18)
+
+            Spacer(minLength: 4)
+
+            if snap.distance >= 0 {
+                HStack(alignment: .lastTextBaseline, spacing: 3) {
+                    Text(snap.distance < 1000 ? String(format: "%.0f", snap.distance)
+                                              : String(format: "%.1f", snap.distance / 1000))
+                        .font(.system(size: 28, weight: .bold, design: .rounded))
+                        .foregroundColor(ink)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                    Text(snap.distance < 1000 ? "米" : "公里")
+                        .font(.system(size: 11))
+                        .foregroundColor(dim)
+                }
+            } else {
+                Text("距离未知")
+                    .font(.system(size: 16, weight: .medium))
+                    .foregroundColor(dim)
+            }
+
+            Spacer(minLength: 4)
+
+            Text("车辆信息还没同步到 · 点开 App 刷新车况")
+                .font(.system(size: 10))
+                .foregroundColor(dim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
     }
 
     private var content: some View {
@@ -470,8 +530,12 @@ struct LLBWidgetView: View {
     /// - 有原始数据但解不出来（数据坏了 / 版本不一致）
     /// - 旧「开关锁」快照有数据、车况没有（说明 App Group 通，只是车况没同步到）
     private var emptyHint: String {
-        if SharedKit.rawLLBExists() {
+        let d = SharedKit.llbDiag()
+        if d.fileBytes > 0 || d.defaultsBytes > 0 {
             return "已有车况数据但读不出来 · 请重装本版"
+        }
+        if !d.container {
+            return "共享区不可用 · 请用 TrollStore 安装本版"
         }
         if SharedKit.hasData {
             return "共享区正常，还没收到车况 · 打开 App 刷新一次"
@@ -480,7 +544,8 @@ struct LLBWidgetView: View {
     }
 
     private var emptyView: some View {
-        VStack(spacing: 6) {
+        let d = SharedKit.llbDiag()
+        return VStack(spacing: 6) {
             Image(systemName: "car.fill")
                 .font(.system(size: 22, weight: .semibold))
                 .foregroundColor(dim)
@@ -493,6 +558,11 @@ struct LLBWidgetView: View {
                 .multilineTextAlignment(.center)
                 .lineLimit(2)
                 .minimumScaleFactor(0.85)
+            // 1.91 诊断：哪条通道有数据一眼可见（容器 / 文件 / 偏好）
+            Text("容器\(d.container ? "✓" : "✗") 文件\(d.fileBytes > 0 ? "✓" : "✗") 偏好\(d.defaultsBytes > 0 ? "✓" : "✗")")
+                .font(.system(size: 9))
+                .foregroundColor(dim.opacity(0.7))
+                .lineLimit(1)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }

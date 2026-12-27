@@ -4919,18 +4919,19 @@ final class LLBStore: ObservableObject {
         info.soc = st.soc
         info.range = st.range
         info.updatedAt = Date().timeIntervalSince1970
-        let ok = SharedKit.saveLLB(info)
-        // 1.88：写共享区发生在 URLSession 回调（后台线程）。以前直接 reload，
-        // 小组件进程偶尔先读到还没落盘的旧值（空），要等 15 分钟才恢复。
-        // 现在放到主线程立刻 reload 一次，0.4 秒后再补一次（等共享区落盘）。
+        // 1.91：保存后立刻读回来校验（文件 / 偏好哪个通道写成功、解得出才算 ok）。
+        // 设置页诊断行会显示「写入失败」，不用猜。
+        let wrote = SharedKit.saveLLB(info)
+        let back = SharedKit.loadLLB()
+        let ok = wrote && back.updatedAt >= info.updatedAt
+        lastWidgetWriteOK = ok
+        // 主线程立刻 reload 一次，0.4 秒后再补一次（防止 WidgetKit 合并刷新时读到半截）
         DispatchQueue.main.async {
             WidgetCenter.shared.reloadAllTimelines()
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
             WidgetCenter.shared.reloadAllTimelines()
         }
-        // 编码/写入失败时记一笔，车辆信息页的诊断行会标出来
-        lastWidgetWriteOK = ok
     }
 
     /// 1.88：最近一次写小组件共享区是否成功（诊断用）
@@ -5973,7 +5974,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1152a"
+    static let buildTag = "b1154a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -10255,6 +10256,8 @@ struct BigButton: View {
     var busy: Bool = false
     /// 1.69：传 true / false 就用自绘锁形图标（true 开锁、false 闭锁），忽略 `icon`
     var lockOpen: Bool? = nil
+    /// 1.90：高度可调（主页单屏版用 52，其余页默认 58）
+    var height: CGFloat = 58
     let action: () -> Void
 
     private var fg: Color { kind == .primary ? Color.white : UI.text }
@@ -10285,7 +10288,7 @@ struct BigButton: View {
             }
             .foregroundColor(fg)
             .frame(maxWidth: .infinity)
-            .frame(height: 58)
+            .frame(height: height)
             .background(
                 RoundedRectangle(cornerRadius: 18, style: .continuous)
                     .fill(bg)
@@ -10850,7 +10853,7 @@ struct MainView: View {
         if liveSpeed > 0 {
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(String(liveSpeed))
-                    .font(.system(size: 38, weight: .bold))
+                    .font(.system(size: 34, weight: .bold))
                     .tracking(-0.6)
                     .foregroundColor(UI.text)
                 Text("km/h")
@@ -10872,7 +10875,7 @@ struct MainView: View {
         VStack(alignment: .trailing, spacing: 2) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(.system(size: 17, weight: .semibold))
                     .foregroundColor(UI.text)
                 Text(unit)
                     .font(.system(size: 11, weight: .medium))
@@ -10888,9 +10891,9 @@ struct MainView: View {
         HStack(spacing: 4) {
             Circle()
                 .fill(g.color)
-                .frame(width: 6, height: 6)
+                .frame(width: 5.5, height: 5.5)
             Text(g.text)
-                .font(.system(size: 11, weight: .medium))
+                .font(.system(size: 10.5, weight: .medium))
                 .foregroundColor(UI.dim)
         }
         .accessibilityLabel(g.text)
@@ -10951,12 +10954,6 @@ struct MainView: View {
         .frame(height: 0)
     }
 
-    private var pullIndicatorHeight: CGFloat {
-        if pullFired && e.refreshing { return 40 }
-        if pullDone { return 40 }
-        return min(max(pullY, 0), 56)
-    }
-
     /// 顶部已经有图标了，把结论里的「✓ / ✗」前缀去掉，避免重复。
     private func stripPullNote(_ s: String) -> String {
         var t = s
@@ -10993,28 +10990,31 @@ struct MainView: View {
                 if pullFired && e.refreshing {
                     ProgressView()
                         .progressViewStyle(CircularProgressViewStyle(tint: UI.dim))
+                        .scaleEffect(0.8)
                 } else if pullDone {
                     Image(systemName: e.refreshNote.hasPrefix("✗")
                           ? "xmark.circle.fill" : "checkmark.circle.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(pullMessageColor)
                 } else {
                     Image(systemName: "arrow.down")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .rotationEffect(.degrees(pullArmed ? 180 : 0))
                         .animation(.easeInOut(duration: 0.16))
                 }
                 Text(pullMessage)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(.system(size: 11.5, weight: .medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
             .foregroundColor(pullMessageColor)
-            .frame(maxWidth: .infinity)
-            .frame(height: pullIndicatorHeight)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 5)
+            .background(Capsule().fill(UI.card))
+            .overlay(Capsule().stroke(UI.line, lineWidth: 1))
             .opacity(((pullFired && e.refreshing) || pullDone)
                      ? 1 : Double(min(1, max(0, pullY / 34))))
-            .padding(.horizontal, 20)
+            .padding(.top, 4)
         }
     }
 
@@ -11027,21 +11027,22 @@ struct MainView: View {
 
     var body: some View {
         NavigationView {
-            ScrollView {
+            GeometryReader { geo in
+            ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     pullProbe
-                    pullIndicator
                     heroBlock
                     metricsBlock
                     actionBlock
                     miniBlock
                     llbBlock
                     autoBlock
-                    refreshButton
-                    footer
+                    Spacer(minLength: 6)
+                    bottomBlock
                 }
-                .padding(.bottom, 26)
+                .frame(minHeight: geo.size.height, alignment: .top)
             }
+            .overlay(pullIndicator, alignment: .top)
             .coordinateSpace(name: "mainScroll")
             .onPreferenceChange(PullOffsetKey.self) { y in
                 handlePull(y)
@@ -11087,6 +11088,7 @@ struct MainView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView().environmentObject(e)
             }
+            }
         }
         .navigationViewStyle(.stack)
         .fullScreenCover(isPresented: $showMapPage) {
@@ -11095,25 +11097,25 @@ struct MainView: View {
         }
     }
 
-    // MARK: 状态区（无卡片）
+    // MARK: 状态区（无卡片，1.90 单屏紧凑版）
 
     private var heroBlock: some View {
         VStack(alignment: .leading, spacing: 0) {
             // 1.64：标题行右侧放「方向 + 车机网络状态」（数据来自云端 lloc.dir / lloc.gsmol）
             HStack(spacing: 8) {
                 Text("当前状态")
-                    .font(.system(size: 11, weight: .semibold))
-                    .tracking(1.1)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .tracking(1.0)
                     .foregroundColor(UI.dim)
                 Spacer(minLength: 6)
                 if liveSpeed > 0 {
                     if let d = dirText {
                         HStack(spacing: 3) {
                             Image(systemName: "location.north.fill")
-                                .font(.system(size: 9, weight: .bold))
+                                .font(.system(size: 8.5, weight: .bold))
                                 .rotationEffect(.degrees(Double(e.car?.dir ?? 0)))
                             Text(d)
-                                .font(.system(size: 11, weight: .medium))
+                                .font(.system(size: 10.5, weight: .medium))
                         }
                         .foregroundColor(UI.dim)
                     }
@@ -11123,48 +11125,50 @@ struct MainView: View {
                 }
             }
 
-            HStack(alignment: .center, spacing: 11) {
+            HStack(alignment: .center, spacing: 10) {
                 Circle()
                     .fill(armedColor)
                     .frame(width: 9, height: 9)
                     .padding(.leading, 1)
                 Text(armedText)
-                    .font(.system(size: 38, weight: .bold))
+                    .font(.system(size: 36, weight: .bold))
                     .tracking(-0.6)
                     .foregroundColor(UI.text)
                 Spacer(minLength: 6)
                 heroReadout
             }
-            .padding(.top, 9)
+            .padding(.top, 3)
 
             Text(subLine)
-                .font(.system(size: 13))
+                .font(.system(size: 12.5))
                 .foregroundColor(UI.dim)
-                .padding(.top, 8)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .padding(.top, 4)
 
             if let c = carCoord {
                 miniMapBlock(c)
-                    .padding(.top, 15)
+                    .padding(.top, 8)
             } else if !e.placeText.isEmpty {
                 // 还没拿到车辆坐标：退回成一行地址文字，点一下仍可尝试打开地图页
                 Button(action: { toggleMap() }) {
                     HStack(spacing: 6) {
                         Image(systemName: "mappin")
-                            .font(.system(size: 13))
+                            .font(.system(size: 12))
                             .foregroundColor(UI.dim)
                         Text(e.placeText)
-                            .font(.system(size: 13))
+                            .font(.system(size: 12))
                             .foregroundColor(UI.text)
                             .lineLimit(1)
                         Spacer(minLength: 0)
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(UI.dim.opacity(0.55))
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(PlainButtonStyle())
-                .padding(.top, 15)
+                .padding(.top, 8)
             }
 
             if !e.lastResult.isEmpty {
@@ -11172,13 +11176,13 @@ struct MainView: View {
                          color: e.lastResult.hasPrefix("✓") ? UI.ok
                              : (e.lastResult.hasPrefix("✗") ? UI.warn : UI.dim),
                          bold: e.lastResult.hasPrefix("✓"))
-                    .padding(.top, 11)
+                    .padding(.top, 5)
             }
 
             // 「为什么现在不动手」只在有提醒时才出现
             if e.whyText.hasPrefix("⚠") {
                 noteLine(e.whyText, color: UI.warn, bold: false)
-                    .padding(.top, 8)
+                    .padding(.top, 4)
             }
 
             if !e.refreshNote.isEmpty {
@@ -11186,11 +11190,11 @@ struct MainView: View {
                          color: e.refreshNote.hasPrefix("✓") ? UI.ok
                              : (e.refreshNote.hasPrefix("✗") ? UI.warn : UI.dim),
                          bold: false)
-                    .padding(.top, 8)
+                    .padding(.top, 4)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 12)
+        .padding(.horizontal, 18)
+        .padding(.top, 4)
     }
 
     /// 1.62：小地图。静态预览（不接管手势），底部压一条地址栏；整块可点，进全屏地图页。
@@ -11200,29 +11204,29 @@ struct MainView: View {
         return Button(action: { toggleMap() }) {
             ZStack(alignment: .bottom) {
                 MiniMapView(lat: c.lat, lng: c.lng, title: name)
-                    .frame(height: 150)
+                    .frame(height: 118)
                     .frame(maxWidth: .infinity)
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     Image(systemName: "mappin")
-                        .font(.system(size: 12))
+                        .font(.system(size: 11))
                         .foregroundColor(UI.dim)
                     Text(place)
-                        .font(.system(size: 12))
+                        .font(.system(size: 11.5))
                         .foregroundColor(UI.text)
                         .lineLimit(1)
                     Spacer(minLength: 0)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 9, weight: .semibold))
                         .foregroundColor(UI.dim.opacity(0.6))
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
                 .background(UI.card.opacity(0.92))
             }
-            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .stroke(UI.line, lineWidth: 1)
             )
             .contentShape(Rectangle())
@@ -11233,7 +11237,7 @@ struct MainView: View {
 
     private func noteLine(_ text: String, color: Color, bold: Bool) -> some View {
         Text(text)
-            .font(.system(size: 12, weight: bold ? .semibold : .regular))
+            .font(.system(size: 11.5, weight: bold ? .semibold : .regular))
             .foregroundColor(color)
             .fixedSize(horizontal: false, vertical: true)
     }
@@ -11259,22 +11263,22 @@ struct MainView: View {
             }
             Rectangle().fill(UI.line).frame(height: 1)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 19)
+        .padding(.horizontal, 18)
+        .padding(.top, 7)
     }
 
     private var metricDivider: some View {
         Rectangle()
             .fill(UI.line)
             .frame(width: 1)
-            .padding(.vertical, 15)
-            .padding(.leading, 14)
+            .padding(.vertical, 9)
+            .padding(.leading, 12)
     }
 
     private func metricCell(value: String, label: String, dot: Color?, isFirst: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             Text(value)
-                .font(.system(size: 17, weight: .semibold))
+                .font(.system(size: 15.5, weight: .semibold))
                 .foregroundColor(UI.text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
@@ -11283,15 +11287,15 @@ struct MainView: View {
                     Circle().fill(d).frame(width: 5, height: 5)
                 }
                 Text(label)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundColor(UI.dim)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, isFirst ? 0 : 14)
-        .padding(.vertical, 14)
+        .padding(.leading, isFirst ? 0 : 12)
+        .padding(.vertical, 8)
     }
 
     // MARK: 主操作
@@ -11302,19 +11306,21 @@ struct MainView: View {
                       icon: "",
                       kind: .primary,
                       busy: e.acting && e.actingDir == 1,
-                      lockOpen: true) {
+                      lockOpen: true,
+                      height: 52) {
                 e.manual(unlock: true)
             }
             BigButton(title: (e.acting && e.actingDir == 2) ? "锁车中…" : "锁车",
                       icon: "",
                       kind: .neutral,
                       busy: e.acting && e.actingDir == 2,
-                      lockOpen: false) {
+                      lockOpen: false,
+                      height: 52) {
                 e.manual(unlock: false)
             }
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 18)
+        .padding(.horizontal, 18)
+        .padding(.top, 9)
     }
 
     // MARK: 次要操作（灰色图标条）
@@ -11346,8 +11352,8 @@ struct MainView: View {
                 e.netOnly(unlock: false)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.top, 6)
+        .padding(.horizontal, 6)
+        .padding(.top, 1)
         .alert(isPresented: $showEngine) {
             Alert(
                 title: Text(engineStart ? "远程启动车辆？" : "远程熄火？"),
@@ -11363,24 +11369,24 @@ struct MainView: View {
     }
 
     private func miniButton(title: String, icon: String, enabled: Bool,
-                            iconSize: CGFloat = 18,
+                            iconSize: CGFloat = 17,
                             action: @escaping () -> Void) -> some View {
         Button(action: {
             Haptic.tap()
             action()
         }) {
-            VStack(spacing: 7) {
+            VStack(spacing: 4) {
                 Image(systemName: icon)
                     .font(.system(size: iconSize, weight: .regular))
-                    .frame(height: 20)
+                    .frame(height: 19)
                     .foregroundColor(enabled ? UI.text.opacity(0.82) : UI.text.opacity(0.22))
                 Text(title)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .tracking(0.2)
                     .foregroundColor(enabled ? UI.dim : UI.dim.opacity(0.35))
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 10)
+            .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
@@ -11395,10 +11401,10 @@ struct MainView: View {
         VStack(spacing: 0) {
             Rectangle().fill(UI.line).frame(height: 1)
             VehicleInfoCard(onOpen: { showLLB = true })
-                .padding(.vertical, 14)
+                .padding(.vertical, 8)
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 4)
+        .padding(.horizontal, 18)
+        .padding(.top, 2)
         .sheet(isPresented: $showLLB) {
             VehicleInfoSheet()
         }
@@ -11410,20 +11416,34 @@ struct MainView: View {
         VStack(spacing: 0) {
             Rectangle().fill(UI.line).frame(height: 1)
 
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("自动模式")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(UI.text)
-                    Text(e.running
-                         ? (e.connected ? "已连车机 · 信号 \(e.rssi) dBm" : "未连接 · 到车边自动重连")
-                         : "已关闭 · 只能用按钮手动控车")
-                        .font(.system(size: 12))
-                        .foregroundColor(UI.dim)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+            HStack(spacing: 10) {
+                Button(action: {
+                    Haptic.tap()
+                    showSettings = true
+                }) {
+                    HStack(spacing: 4) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text("自动模式")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(UI.text)
+                            Text(e.running
+                                 ? (e.connected ? "已连车机 · 信号 \(e.rssi) dBm" : "未连接 · 到车边自动重连")
+                                 : "已关闭 · 只能用按钮手动控车")
+                                .font(.system(size: 11))
+                                .foregroundColor(UI.dim)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.82)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundColor(UI.dim.opacity(0.55))
+                    }
+                    .contentShape(Rectangle())
                 }
-                Spacer(minLength: 8)
+                .buttonStyle(PlainButtonStyle())
+
+                Spacer(minLength: 6)
+
                 Toggle("", isOn: Binding(
                     get: { e.running },
                     set: { on in
@@ -11433,59 +11453,48 @@ struct MainView: View {
                 .labelsHidden()
                 .toggleStyle(SwitchToggleStyle(tint: UI.accent))
             }
-            .padding(.vertical, 15)
+            .padding(.vertical, 8)
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 2)
+    }
 
-            Rectangle().fill(UI.line).frame(height: 1)
+    // MARK: 刷新与页脚（1.90：并成一行功能区，贴在屏底）
 
+    private var bottomBlock: some View {
+        VStack(spacing: 3) {
             Button(action: {
                 Haptic.tap()
-                showSettings = true
+                e.manualRefresh()
             }) {
-                HStack(spacing: 8) {
-                    Text("自动开关与参数")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundColor(UI.text)
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(UI.dim.opacity(0.55))
+                HStack(spacing: 5) {
+                    if e.refreshing {
+                        ProgressView()
+                            .progressViewStyle(CircularProgressViewStyle(tint: UI.dim))
+                            .scaleEffect(0.6)
+                            .frame(width: 13, height: 13)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    Text(e.refreshing ? "读取中…" : "刷新车辆状态")
+                        .font(.system(size: 12.5, weight: .medium))
                 }
-                .padding(.vertical, 15)
+                .foregroundColor(e.refreshing ? UI.dim : UI.accent)
+                .frame(maxWidth: .infinity)
+                .frame(height: 32)
                 .contentShape(Rectangle())
             }
             .buttonStyle(PlainButtonStyle())
+            .disabled(e.refreshing)
+
+            Text("作者：胖胖胖 · 微信 zhengyongfu")
+                .font(.system(size: 10))
+                .foregroundColor(UI.dim.opacity(0.7))
         }
-        .padding(.horizontal, 20)
-        .padding(.top, 6)
-    }
-
-    // MARK: 刷新与页脚
-
-    private var refreshButton: some View {
-        Button(action: {
-            Haptic.tap()
-            e.manualRefresh()
-        }) {
-            Text(e.refreshing ? "读取中…" : "刷新车辆状态")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(e.refreshing ? UI.dim : UI.accent)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 18)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainButtonStyle())
-        .disabled(e.refreshing)
-        .padding(.horizontal, 20)
-        .padding(.top, 4)
-    }
-
-    private var footer: some View {
-        Text("作者：胖胖胖 · 微信 zhengyongfu")
-            .font(.system(size: 11))
-            .foregroundColor(UI.dim.opacity(0.75))
-            .frame(maxWidth: .infinity)
-            .padding(.top, 2)
-            .padding(.horizontal, 20)
+        .padding(.horizontal, 18)
+        .padding(.top, 2)
+        .padding(.bottom, 2)
     }
 }
 
@@ -12535,12 +12544,152 @@ struct LLBGrid8: View {
     }
 }
 
-/// 主页上的「车辆信息」卡（1.84）：3×3 九项 + 1.86 追加 8 格 + 底部一行预约充电状态，
-/// 整块可点进详情页；右上角「采集 HH:mm ↻ ›」里的 ↻ 是 1.87 新增的手动刷新按钮。
+/// 1.90：主页单屏版统一网格里的一格数据（标签 / 数值 / 单位 / 颜色）。
+struct LLBMetric {
+    let label: String
+    let value: String
+    let unit: String
+    let color: Color
+}
+
+/// 1.90：把原「9 项 + 8 格」共 17 个读数合成一张 4 列均匀网格（第 5 行最后一格给预约充电）。
+/// 取值 / 单位 / 配色沿用 1.84～1.89 的判定，只是排版变了：
+/// - 原 9 项：电池健康度、电池剩余度数、插枪状态、电池温度、电机温度、控制器温度、小电瓶电压、当前电压、当前电流
+/// - 原 8 格：续航里程、电量、上电状态、车门状态、车窗状态、昨日行驶里程、总里程、刷新时间
+/// - 预约充电：有预约显示 `22:00–06:00`（蓝色），没设置显示「未设置」
+enum LLBMetrics {
+    private static func t(_ s: String) -> String {
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func list(_ st: LLBStatus, trip: String) -> [LLBMetric] {
+        // 上电：与 LLBExtraCell 同口径（accActPos 不可靠，综合电压 / 电流）
+        let hasAny = !t(st.accPos).isEmpty || !t(st.voltage).isEmpty || !t(st.current).isEmpty
+        let power = hasAny ? st.powerText : "—"
+        let powerColor: Color = power == "已上电" ? UI.ok : (power == "未上电" ? UI.dim : UI.text)
+
+        let door = t(st.doorOpen)
+        let doorText = door.isEmpty ? "—" : (door == "0" ? "门已关" : "门未关")
+        let doorColor: Color = door.isEmpty ? UI.text : (door == "0" ? UI.ok : UI.warn)
+
+        let win = t(st.windowOpen)
+        let winText = win.isEmpty ? "—" : (win == "0" ? "窗已关" : "窗未关")
+        let winColor: Color = win.isEmpty ? UI.text : (win == "0" ? UI.ok : UI.warn)
+
+        let tripText = t(trip).isEmpty ? "—" : LLBExtraCell.grouped(trip)
+        let mileText = t(st.mileage).isEmpty ? "—" : LLBExtraCell.grouped(st.mileage)
+
+        var timeText = "—"
+        if !t(st.collectTime).isEmpty {
+            let parts = st.collectTime.split(separator: " ")
+            timeText = parts.count >= 2 ? String(parts[1]) : st.collectTime
+        }
+
+        return [
+            LLBMetric(label: "电池健康度", value: LLBStatCell.num(st.batteryHealth, decimals: -1), unit: "%", color: UI.text),
+            LLBMetric(label: "电池剩余度数", value: LLBStatCell.num(st.remainingEnergy, decimals: -1), unit: "度", color: UI.text),
+            LLBMetric(label: "插枪状态", value: st.plugText, unit: "", color: UI.text),
+            LLBMetric(label: "电池温度", value: LLBStatCell.num(st.batteryTemp, decimals: 0), unit: "℃", color: UI.text),
+            LLBMetric(label: "电机温度", value: LLBStatCell.num(st.motorTemp, decimals: 0), unit: "℃", color: UI.text),
+            LLBMetric(label: "控制器温度", value: LLBStatCell.num(st.invTemp, decimals: 0), unit: "℃", color: UI.text),
+            LLBMetric(label: "小电瓶电压", value: LLBStatCell.num(st.lowBatVol, decimals: 1), unit: "V", color: UI.text),
+            LLBMetric(label: "当前电压", value: LLBStatCell.num(st.voltage, decimals: 1), unit: "V", color: UI.text),
+            LLBMetric(label: "当前电流", value: LLBStatCell.num(st.current, decimals: 1), unit: "A", color: UI.text),
+            LLBMetric(label: "续航里程", value: LLBStatCell.num(st.range, decimals: -1), unit: "km", color: UI.text),
+            LLBMetric(label: "电量", value: LLBStatCell.num(st.soc, decimals: -1), unit: "%", color: UI.text),
+            LLBMetric(label: "上电状态", value: power, unit: "", color: powerColor),
+            LLBMetric(label: "车门状态", value: doorText, unit: "", color: doorColor),
+            LLBMetric(label: "车窗状态", value: winText, unit: "", color: winColor),
+            LLBMetric(label: "昨日行驶里程", value: tripText, unit: "km", color: UI.text),
+            LLBMetric(label: "总里程", value: mileText, unit: "km", color: UI.text),
+            LLBMetric(label: "刷新时间", value: timeText, unit: "", color: UI.text)
+        ]
+    }
+}
+
+/// 1.90：主页单屏版的小格（标签 10pt / 数值 15pt / 单位 9.5pt），比详情页的 19pt 小一号。
+struct LLBMiniCell: View {
+    let label: String
+    let value: String
+    var unit: String = ""
+    var color: Color = UI.text
+    var valueSize: CGFloat = 15
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text(label)
+                .font(.system(size: 10))
+                .foregroundColor(UI.dim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.78)
+            HStack(alignment: .firstTextBaseline, spacing: 1.5) {
+                Text(value)
+                    .font(.system(size: valueSize, weight: .semibold))
+                    .foregroundColor(color)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.6)
+                if !unit.isEmpty && value != "—" {
+                    Text(unit)
+                        .font(.system(size: 9.5, weight: .medium))
+                        .foregroundColor(UI.dim)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// 1.90：4 列 × 5 行固定网格（17 项读数 + 第 5 行「预约充电」占第 2 格）。
+struct LLBCompactGrid: View {
+    let st: LLBStatus
+    let trip: String
+    let reserve: LLBReserve?
+
+    private var items: [LLBMetric] {
+        return LLBMetrics.list(st, trip: trip)
+    }
+
+    private var reserveValue: String {
+        guard let r = reserve else { return "—" }
+        return r.hasReservation ? "\(r.startText)–\(r.endText)" : "未设置"
+    }
+
+    private var reserveColor: Color {
+        return (reserve?.hasReservation ?? false) ? UI.accent : UI.dim
+    }
+
+    private func cell(_ m: LLBMetric) -> some View {
+        return LLBMiniCell(label: m.label, value: m.value, unit: m.unit, color: m.color)
+    }
+
+    var body: some View {
+        // 一次算好 17 项再排，避免每格都重算一遍格式化
+        let m = items
+        return VStack(alignment: .leading, spacing: 7) {
+            ForEach(0..<4, id: \.self) { r in
+                HStack(alignment: .top, spacing: 7) {
+                    ForEach(0..<4, id: \.self) { c in
+                        self.cell(m[r * 4 + c])
+                    }
+                }
+            }
+            HStack(alignment: .top, spacing: 7) {
+                self.cell(m[16])
+                LLBMiniCell(label: "预约充电", value: self.reserveValue, unit: "", color: self.reserveColor, valueSize: 12.5)
+                Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+            }
+        }
+    }
+}
+
+/// 主页上的「车辆信息」卡（1.90 单屏版）：标题行 + 4 列 × 5 行网格（17 项读数 + 预约充电），
+/// 整块可点进详情页；右上角「采集 HH:mm ↻ ›」里的 ↻ 是手动刷新按钮。
 ///
-/// 1.87 起外层不再用 Button 包住整张卡，改成 contentShape + onTapGesture：
-/// Button 里套 Button（刷新按钮）在 iOS 14 只会响应外层，而且 Button 的 label
-/// 里带条件内容时刷新容易出现文字重叠的残影。
+/// 1.87 起外层不用 Button 包住整张卡（改成 contentShape + onTapGesture），
+/// 避免 Button 套 Button 与 LazyVGrid 复用导致的文字重叠 / 跳动；
+/// 1.90 再把原来的「9 项 3 列 + 8 格 4 列 + 单独一行预约」合并成一张均匀网格，
+/// 字号与间距收紧，整页才能在 14 Pro Max 一屏放下。
 struct VehicleInfoCard: View {
     @ObservedObject var llb = LLBStore.shared
     var onOpen: () -> Void = {}
@@ -12562,16 +12711,6 @@ struct VehicleInfoCard: View {
         return UI.dim
     }
 
-    private var reserveText: String {
-        guard let r = llb.reserve else { return "—" }
-        return r.hasReservation ? "每天 \(r.startText)–\(r.endText)" : "未设置"
-    }
-
-    private var reserveColor: Color {
-        if llb.reserve?.hasReservation ?? false { return UI.accent }
-        return UI.dim
-    }
-
     static func shortTime(_ s: String) -> String {
         let parts = s.split(separator: " ")
         if parts.count >= 2 {
@@ -12582,15 +12721,15 @@ struct VehicleInfoCard: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
                 Text("车辆信息")
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundColor(UI.text)
                     .lineLimit(1)
                 Spacer(minLength: 4)
                 Text(trailingText)
-                    .font(.system(size: 11))
+                    .font(.system(size: 10.5))
                     .foregroundColor(trailingColor)
                     .lineLimit(1)
                 if llb.configured {
@@ -12602,14 +12741,14 @@ struct VehicleInfoCard: View {
                             if llb.loading {
                                 ProgressView()
                                     .progressViewStyle(CircularProgressViewStyle(tint: UI.dim))
-                                    .scaleEffect(0.55)
+                                    .scaleEffect(0.5)
                             } else {
                                 Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 12, weight: .semibold))
+                                    .font(.system(size: 11, weight: .semibold))
                                     .foregroundColor(UI.accent)
                             }
                         }
-                        .frame(width: 26, height: 26)
+                        .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(PlainButtonStyle())
@@ -12617,32 +12756,20 @@ struct VehicleInfoCard: View {
                     .accessibilityLabel("刷新车辆信息")
                 }
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 11, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(UI.dim.opacity(0.55))
             }
 
             if llb.configured, let st = llb.status {
-                LLBGrid9(st: st, spacing: 14, colSpacing: 10)
-                Rectangle().fill(UI.line).frame(height: 1)
-                LLBGrid8(st: st, trip: llb.yesterdayTrip, spacing: 14, colSpacing: 10)
-                Rectangle().fill(UI.line).frame(height: 1)
-                HStack(spacing: 6) {
-                    Text("预约充电")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundColor(UI.text)
-                    Spacer(minLength: 4)
-                    Text(reserveText)
-                        .font(.system(size: 13))
-                        .foregroundColor(reserveColor)
-                }
+                LLBCompactGrid(st: st, trip: llb.yesterdayTrip, reserve: llb.reserve)
             } else if llb.configured {
                 Text(llb.loading ? "正在读取车辆信息…" : (llb.note.isEmpty ? "点一下读取车辆信息与预约充电" : llb.note))
-                    .font(.system(size: 12))
+                    .font(.system(size: 11.5))
                     .foregroundColor(llb.note.hasPrefix("✗") ? UI.warn : UI.dim)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text("点这里登录菱菱邦账号，显示车辆信息与预约充电")
-                    .font(.system(size: 12))
+                    .font(.system(size: 11.5))
                     .foregroundColor(UI.dim)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -12722,6 +12849,7 @@ struct VehicleInfoPage: View {
     /// - 「还没写入」= 车况还没成功写进共享区（刷新一次车况会自动写）。
     private var widgetDiag: some View {
         let info = SharedKit.loadLLB()
+        let d = SharedKit.llbDiag()
         let has = info.updatedAt > 0
         let f = DateFormatter()
         f.locale = Locale(identifier: "zh_CN")
@@ -12729,7 +12857,9 @@ struct VehicleInfoPage: View {
         let t = has ? f.string(from: Date(timeIntervalSince1970: info.updatedAt)) : "--"
         var txt = has ? "小组件共享区：已写入 " + t : "小组件共享区：还没写入（刷新一次车况后自动写入）"
         if has && !info.health.isEmpty { txt += " · 健康度 " + info.health + "%" }
-        if llb.lastWidgetWriteOK == false { txt += " · 写入返回失败" }
+        // 1.91：文件 / 偏好两条通道各自的状态，排查时一眼看到卡在哪
+        txt += " · 容器\(d.container ? "✓" : "✗") 文件\(d.fileBytes > 0 ? "✓" : "✗") 偏好\(d.defaultsBytes > 0 ? "✓" : "✗")"
+        if llb.lastWidgetWriteOK == false { txt += " · 写入失败" }
         return HStack(spacing: 6) {
             Image(systemName: has ? "checkmark.circle.fill" : "exclamationmark.circle")
                 .font(.system(size: 11))
@@ -12738,7 +12868,7 @@ struct VehicleInfoPage: View {
                 .font(.system(size: 11))
                 .foregroundColor(UI.dim)
                 .fixedSize(horizontal: false, vertical: true)
-                .lineLimit(2)
+                .lineLimit(3)
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 4)

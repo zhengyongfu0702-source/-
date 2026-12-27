@@ -149,24 +149,102 @@ enum SharedKit {
         }
     }
 
-    @discardableResult
-    static func saveLLB(_ x: LLBInfo) -> Bool {
-        guard let d = defaults, let data = try? JSONEncoder().encode(x) else { return false }
-        d.set(data, forKey: llbKey)
-        // 1.88：写完立刻落盘。主 App 写完马上 reload，小组件进程有时先读到旧缓存（空），
-        // 要等下一次刷新才有数据——synchronize() 让共享区立刻可见。
-        _ = d.synchronize()
-        return true
+    // MARK: 1.91 车况数据的两个共享通道（文件 + UserDefaults）
+    //
+    // 1.87~1.90 只走 `UserDefaults(suiteName:)`。旧「开关锁」小组件（Snapshot）
+    // 一直正常，说明 App Group 本身是通的；但车况这份数据在真机上始终读不到，
+    // 最可能的原因是 cfprefsd 对 suite 域的跨进程缓存：主 App 刚 set + synchronize，
+    // 小组件进程（可能早已活着）读到的还是旧缓存；reload 多少次都一样。
+    //
+    // 1.91 起车况同时写两处：
+    //   ① App Group 容器里的普通文件 `sxkc_llb.json`（原子写，绕开 cfprefsd 缓存）
+    //   ② 原来的 UserDefaults suite（保留兼容）
+    // 读的时候两边都读、取 updatedAt 更新的那份。
+    // 文件通道失败不致命，偏好通道成功也算写成功；两个都失败才返回 false。
+
+    private static let llbFile = "sxkc_llb.json"
+
+    /// App Group 共享容器目录（Entitlements 没生效时为 nil）
+    static var groupDir: URL? {
+        return FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupId)
     }
 
-    static func loadLLB() -> LLBInfo {
+    private static func llbFileURL() -> URL? {
+        return groupDir?.appendingPathComponent(llbFile)
+    }
+
+    @discardableResult
+    static func saveLLB(_ x: LLBInfo) -> Bool {
+        guard let data = try? JSONEncoder().encode(x) else { return false }
+        var ok = false
+
+        // ① 文件通道
+        if let u = llbFileURL() {
+            do {
+                try data.write(to: u, options: .atomic)
+                ok = true
+            } catch {
+                // 忽略：还有偏好通道兜底
+            }
+        }
+
+        // ② 偏好通道（1.87~1.90 的老路）
+        if let d = defaults {
+            d.set(data, forKey: llbKey)
+            _ = d.synchronize()
+            ok = true
+        }
+        return ok
+    }
+
+    private static func loadLLBFile() -> LLBInfo {
+        guard let u = llbFileURL(),
+              let data = try? Data(contentsOf: u),
+              let x = try? JSONDecoder().decode(LLBInfo.self, from: data) else { return .empty }
+        return x
+    }
+
+    private static func loadLLBDefaults() -> LLBInfo {
         guard let d = defaults, let data = d.data(forKey: llbKey),
               let x = try? JSONDecoder().decode(LLBInfo.self, from: data) else { return .empty }
         return x
     }
 
-    /// 1.88 诊断：共享区里有没有这份原始数据（用来区分「没写进来」和「写了但解不出来」）
+    /// 两边都读，谁的时间戳新用谁（正常一样；某一边缓存旧了也不会显示旧数据）
+    static func loadLLB() -> LLBInfo {
+        let f = loadLLBFile()
+        let d = loadLLBDefaults()
+        return f.updatedAt >= d.updatedAt ? f : d
+    }
+
+    /// 1.88 诊断：共享区里有没有这份原始数据（用来区分「没写进来」和「写了但解不出来」）。
+    /// 1.91：文件通道或偏好通道任一有数据即算有。
     static func rawLLBExists() -> Bool {
-        return defaults?.data(forKey: llbKey) != nil
+        return llbFileURL().flatMap { try? Data(contentsOf: $0) } != nil
+            || defaults?.data(forKey: llbKey) != nil
+    }
+
+    /// 1.91 诊断快照：两个通道各自是否可读、多少字节、时间戳。
+    /// 设置页诊断行与小组件空态都用它，一眼能看出卡在「容器 / 文件 / 偏好」哪一环。
+    struct LLBDiag {
+        var container = false
+        var fileBytes = 0
+        var fileAt: Double = 0
+        var defaultsBytes = 0
+        var defaultsAt: Double = 0
+    }
+
+    static func llbDiag() -> LLBDiag {
+        var r = LLBDiag()
+        r.container = groupDir != nil
+        if let u = llbFileURL(), let data = try? Data(contentsOf: u) {
+            r.fileBytes = data.count
+            r.fileAt = (try? JSONDecoder().decode(LLBInfo.self, from: data))?.updatedAt ?? 0
+        }
+        if let d = defaults, let data = d.data(forKey: llbKey) {
+            r.defaultsBytes = data.count
+            r.defaultsAt = (try? JSONDecoder().decode(LLBInfo.self, from: data))?.updatedAt ?? 0
+        }
+        return r
     }
 }
