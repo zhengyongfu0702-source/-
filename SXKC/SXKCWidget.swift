@@ -1,5 +1,6 @@
 import WidgetKit
 import SwiftUI
+import UIKit
 
 // MARK: - 数据
 
@@ -304,7 +305,6 @@ extension View {
 
 // MARK: - 入口
 
-@main
 struct SXWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: "SXKCWidget", provider: SXProvider()) { entry in
@@ -313,5 +313,188 @@ struct SXWidget: Widget {
         .configurationDisplayName("开关锁与距离")
         .description("显示车辆锁止状态和距车距离，点一下就能开锁或锁车。")
         .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+
+// MARK: - 1.87 车辆信息小组件（菱菱邦 B 账号读数）
+
+struct LLBEntry: TimelineEntry {
+    let date: Date
+    let info: SharedKit.LLBInfo
+}
+
+struct LLBProvider: TimelineProvider {
+
+    func placeholder(in context: Context) -> LLBEntry {
+        LLBEntry(date: Date(), info: SharedKit.LLBInfo.sample)
+    }
+
+    func getSnapshot(in context: Context, completion: @escaping (LLBEntry) -> Void) {
+        completion(LLBEntry(date: Date(), info: SharedKit.loadLLB()))
+    }
+
+    func getTimeline(in context: Context, completion: @escaping (Timeline<LLBEntry>) -> Void) {
+        let e = LLBEntry(date: Date(), info: SharedKit.loadLLB())
+        // 15 分钟兜底；主 App 每次读到车况都会写共享区并 reloadAllTimelines()
+        completion(Timeline(entries: [e], policy: .after(Date().addingTimeInterval(15 * 60))))
+    }
+}
+
+/// 车辆信息小组件（中号，2 列 × 4 行，对齐 52Car / 原版那张「车辆信息」卡片）：
+/// 电池健康度 / 电池剩余度数 / 电池温度 / 电机温度 / 控制器温度 / 当前电压 / 小电瓶电压 / 当前电流。
+///
+/// 数据由主 App 的 LLBStore 读到车况后写进 App Group（SharedKit.saveLLB），
+/// 小组件自己不联网。
+struct LLBWidgetView: View {
+
+    var entry: LLBEntry
+
+    private var info: SharedKit.LLBInfo { entry.info }
+    private var hasData: Bool { info.updatedAt > 0 }
+
+    private let ink = Color(UIColor.label)
+    private let dim = Color(UIColor.secondaryLabel)
+    private let cGreen = Color(red: 0.133, green: 0.773, blue: 0.369)
+    private let cOrange = Color(red: 0.961, green: 0.620, blue: 0.043)
+    private let cBlue = Color(red: 0.039, green: 0.424, blue: 1.0)
+
+    private var refreshText: String {
+        guard info.updatedAt > 0 else { return "" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "HH:mm"
+        return "刷新 " + f.string(from: Date(timeIntervalSince1970: info.updatedAt))
+    }
+
+    private struct Cell {
+        let label: String
+        let value: String
+        let unit: String
+        let icon: String
+        let color: Color
+    }
+
+    private var cells: [Cell] {
+        return [
+            Cell(label: "电池健康度", value: info.health, unit: "%", icon: "heart.fill", color: cGreen),
+            Cell(label: "电池剩余度数", value: info.remainingEnergy, unit: "度", icon: "battery.100", color: cBlue),
+            Cell(label: "电池温度", value: info.batteryTemp, unit: "℃", icon: "thermometer", color: cOrange),
+            Cell(label: "电机温度", value: info.motorTemp, unit: "℃", icon: "thermometer", color: cOrange),
+            Cell(label: "控制器温度", value: info.invTemp, unit: "℃", icon: "cpu", color: cOrange),
+            Cell(label: "当前电压", value: info.voltage, unit: "V", icon: "bolt.fill", color: cBlue),
+            Cell(label: "小电瓶电压", value: info.lowBatVol, unit: "V", icon: "battery.100", color: cBlue),
+            Cell(label: "当前电流", value: info.current, unit: "A", icon: "bolt.horizontal.fill", color: cOrange)
+        ]
+    }
+
+    var body: some View {
+        Group {
+            if hasData {
+                content
+            } else {
+                emptyView
+            }
+        }
+        .widgetBackground(Color(UIColor.systemBackground))
+    }
+
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .top, spacing: 6) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("车辆信息")
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundColor(ink)
+                        .lineLimit(1)
+                    Text(info.carName.isEmpty ? "五菱 k-car" : info.carName)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(dim)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 4)
+                Text(refreshText)
+                    .font(.system(size: 10))
+                    .foregroundColor(dim)
+                    .lineLimit(1)
+            }
+            .frame(height: 32, alignment: .top)
+
+            Spacer(minLength: 4)
+
+            VStack(spacing: 7) {
+                ForEach(0..<4, id: \.self) { r in
+                    HStack(spacing: 10) {
+                        cellView(cells[r * 2])
+                        cellView(cells[r * 2 + 1])
+                    }
+                }
+            }
+        }
+    }
+
+    private func cellView(_ c: Cell) -> some View {
+        HStack(spacing: 4) {
+            Image(systemName: c.icon)
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(c.color)
+                .frame(width: 13)
+            Text(c.label)
+                .font(.system(size: 10.5))
+                .foregroundColor(dim)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 2)
+            // 注意：Font.monospacedDigit() 是 iOS 15 才有的，本工程最低 iOS 14，用普通字体
+            Text(c.value.isEmpty ? "—" : c.value)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(c.value.isEmpty ? dim : ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+            if !c.value.isEmpty {
+                Text(c.unit)
+                    .font(.system(size: 9.5))
+                    .foregroundColor(dim)
+                    .lineLimit(1)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var emptyView: some View {
+        VStack(spacing: 6) {
+            Image(systemName: "car.fill")
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundColor(dim)
+            Text("车辆信息")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundColor(ink)
+            Text("打开「五菱控车 → 设置 → 车辆信息与充电」登录后显示")
+                .font(.system(size: 10.5))
+                .foregroundColor(dim)
+                .multilineTextAlignment(.center)
+                .lineLimit(2)
+                .minimumScaleFactor(0.85)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+}
+
+struct SXLLBWidget: Widget {
+    var body: some WidgetConfiguration {
+        StaticConfiguration(kind: "SXKCWidgetLLB", provider: LLBProvider()) { entry in
+            LLBWidgetView(entry: entry)
+        }
+        .configurationDisplayName("车辆信息")
+        .description("显示电池健康度、剩余度数、电池/电机/控制器温度、电压、电流等读数。")
+        .supportedFamilies([.systemMedium])
+    }
+}
+
+@main
+struct SXWidgetBundle: WidgetBundle {
+    @WidgetBundleBuilder
+    var body: some Widget {
+        SXWidget()
+        SXLLBWidget()
     }
 }

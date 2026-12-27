@@ -79,4 +79,78 @@ enum SharedKit {
     static let unlockURL = URL(string: "sxkc://unlock")!
     static let lockURL = URL(string: "sxkc://lock")!
     static let openURL = URL(string: "sxkc://open")!
+
+    // MARK: 1.87 「车辆信息」小组件（B 账号 / 菱菱邦读到的读数）
+
+    private static let llbKey = "sxkc.widget.llb"
+
+    /// 车辆信息小组件要显示的读数（全部字符串，空 = 没读到显示 —）。
+    ///
+    /// 和主快照分开存一个 key：主 App 每次锁车/距离变化重写 Snapshot 时
+    /// 不会把这份读数冲掉。
+    struct LLBInfo: Codable, Equatable {
+        var carName = ""
+        var health = ""
+        var remainingEnergy = ""
+        var batteryTemp = ""
+        var motorTemp = ""
+        var invTemp = ""
+        var voltage = ""
+        var lowBatVol = ""
+        var current = ""
+        var charging = ""
+        var soc = ""
+        var range = ""
+        /// 主 App 最近一次读到车况的时刻（秒级时间戳）；0 = 还没读过
+        var updatedAt: Double = 0
+
+        static let empty = LLBInfo()
+
+        // 缺字段的旧数据也能解出来（以后加字段不会把旧缓存读崩）
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            carName = (try? c.decode(String.self, forKey: .carName)) ?? ""
+            health = (try? c.decode(String.self, forKey: .health)) ?? ""
+            remainingEnergy = (try? c.decode(String.self, forKey: .remainingEnergy)) ?? ""
+            batteryTemp = (try? c.decode(String.self, forKey: .batteryTemp)) ?? ""
+            motorTemp = (try? c.decode(String.self, forKey: .motorTemp)) ?? ""
+            invTemp = (try? c.decode(String.self, forKey: .invTemp)) ?? ""
+            voltage = (try? c.decode(String.self, forKey: .voltage)) ?? ""
+            lowBatVol = (try? c.decode(String.self, forKey: .lowBatVol)) ?? ""
+            current = (try? c.decode(String.self, forKey: .current)) ?? ""
+            charging = (try? c.decode(String.self, forKey: .charging)) ?? ""
+            soc = (try? c.decode(String.self, forKey: .soc)) ?? ""
+            range = (try? c.decode(String.self, forKey: .range)) ?? ""
+            updatedAt = (try? c.decode(Double.self, forKey: .updatedAt)) ?? 0
+        }
+
+        /// 小组件占位 / 预览用（数值来自 2026-12-27 实测）
+        static var sample: LLBInfo {
+            var x = LLBInfo()
+            x.carName = "五菱 k-car"
+            x.health = "93"
+            x.remainingEnergy = "6.8"
+            x.batteryTemp = "8"
+            x.motorTemp = "9"
+            x.invTemp = "8"
+            x.voltage = "10.9"
+            x.lowBatVol = "12.4"
+            x.current = "0"
+            x.updatedAt = 1
+            return x
+        }
+    }
+
+    static func saveLLB(_ x: LLBInfo) {
+        guard let d = defaults, let data = try? JSONEncoder().encode(x) else { return }
+        d.set(data, forKey: llbKey)
+    }
+
+    static func loadLLB() -> LLBInfo {
+        guard let d = defaults, let data = d.data(forKey: llbKey),
+              let x = try? JSONDecoder().decode(LLBInfo.self, from: data) else { return .empty }
+        return x
+    }
 }

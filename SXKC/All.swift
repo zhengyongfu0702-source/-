@@ -14,6 +14,7 @@
 
 import Foundation
 import CommonCrypto
+import Security
 import CoreLocation
 import UIKit
 import UserNotifications
@@ -2256,10 +2257,12 @@ enum StoreKey {
     // 只放 Token 与 VIN，和 A 账号（tid/btkey/passhash）完全分开；
     // A 账号退出登录（logout）不会清这两个键。
 
-    /// 菱菱邦 Access Token（粘贴进来的那个）
+    /// 菱菱邦 Access Token（账号密码登录自动拿到，或手动粘贴）
     static let llbToken = "llb_token"
     /// 车辆 VIN（queryDefaultCarStatus 返回后顺手存下，预约充电要用）
     static let llbVin = "llb_vin"
+    /// 1.87：B 账号登录用的手机号（只记手机号；密码在 Keychain，不在 UserDefaults）
+    static let llbMobile = "llb_mobile"
 }
 
 /// 1.33：内置的高德 Web 服务 key。用户不需要填，开箱就能显示地名。
@@ -2548,6 +2551,68 @@ final class Store {
     var llbVin: String {
         get { return str(StoreKey.llbVin) }
         set { put(StoreKey.llbVin, newValue) }
+    }
+
+    /// 1.87：B 账号登录手机号（只用于登录框回填；密码存 Keychain）
+    var llbMobile: String {
+        get { return str(StoreKey.llbMobile) }
+        set { put(StoreKey.llbMobile, newValue.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+}
+
+
+// ==========================================================================
+//  SXKC/Core/Keychain.swift  ——  钥匙串（菱菱邦登录手机号与密码）
+// ==========================================================================
+
+/// 1.87：菱菱邦（B 账号）登录用的手机号与密码存取。
+///
+/// 密码只进系统 Keychain（`kSecClassGenericPassword`，`ThisDeviceOnly` 不随备份走），
+/// 不写 UserDefaults、不进日志。Access Token 仍走原来的 `Store.llbToken`（换 Token 后自动更新）。
+enum Keychain {
+
+    private static let service = "cn.sxkc.llb"
+
+    static let mobileKey = "mobile"
+    static let passwordKey = "password"
+
+    /// 写入（有同账号旧值先删再写）
+    @discardableResult
+    static func set(_ value: String, for account: String) -> Bool {
+        delete(account)
+        guard !value.isEmpty, let data = value.data(using: .utf8) else { return false }
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        return SecItemAdd(q as CFDictionary, nil) == errSecSuccess
+    }
+
+    /// 读取；没有或失败返回空串
+    static func get(_ account: String) -> String {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var out: CFTypeRef?
+        let st = SecItemCopyMatching(q as CFDictionary, &out)
+        guard st == errSecSuccess, let d = out as? Data else { return "" }
+        return String(data: d, encoding: .utf8) ?? ""
+    }
+
+    static func delete(_ account: String) {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(q as CFDictionary)
     }
 }
 
@@ -4390,6 +4455,98 @@ enum LLBAPI {
         return "\(v)"
     }
 
+    // MARK: 1.87 账号密码登录（自动拿 Access Token）
+
+    /// 登录接口（52Car 1.1.3 反汇编核对 + 实测）：
+    /// `POST https://hapi.00bang.cn/llb/oauth/llb/ucenter/login`，
+    /// 表单 `mobile / password / client_id / client_secret / response_type=token / state`。
+    ///
+    /// - `client_id` = `2019041810222516127`，`client_secret` = `c5ad2a…0310`
+    ///   （和车控接口那套 `sgmw_llb` 的不是同一个，实测只带这些参数才过 `160002` 校验）；
+    /// - `state` 是去横线的 UUID hex；
+    /// - 密码**原样明文**提交（反汇编里没看到哈希/加密），这里也不做本地哈希；
+    /// - 成功时从 `data.access_token` 取 Token（兜底再找 `accessToken` / `token`）；
+    /// - 失败把服务端的 `errorMessage` 原样带回（实测假账号会返回 `40051 密码错误…`）。
+    static let loginURL = "https://hapi.00bang.cn/llb/oauth/llb/ucenter/login"
+    static let loginClientID = "2019041810222516127"
+    static let loginClientSecret = "c5ad2a4290faa3df39683865c2e10310"
+
+    /// 表单值编码：只保留字母数字和 `-._~`，其余全部百分号转义
+    /// （`urlQueryAllowed` 会漏掉 `&` `+` `=`，密码里带这些符号会把表单切坏）。
+    private static func formEncode(_ s: String) -> String {
+        var cs = CharacterSet.alphanumerics
+        cs.insert(charactersIn: "-._~")
+        return s.addingPercentEncoding(withAllowedCharacters: cs) ?? s
+    }
+
+    private static func findToken(_ j: [String: Any]) -> String {
+        if let d = j["data"] as? [String: Any] {
+            for k in ["access_token", "accessToken", "token"] {
+                let v = val(d, k)
+                if !v.isEmpty { return v }
+            }
+        }
+        for k in ["access_token", "accessToken", "token"] {
+            let v = val(j, k)
+            if !v.isEmpty { return v }
+        }
+        return ""
+    }
+
+    static func login(mobile: String, password: String,
+                      completion: @escaping (Result<String, Error>) -> Void) {
+        let m = mobile.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !m.isEmpty, !password.isEmpty else {
+            DispatchQueue.main.async { completion(.failure(LLBError.api("手机号和密码都要填"))) }
+            return
+        }
+        guard let url = URL(string: loginURL) else {
+            DispatchQueue.main.async { completion(.failure(LLBError.badResponse)) }
+            return
+        }
+        let state = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
+        let form: [(String, String)] = [
+            ("mobile", m),
+            ("password", password),
+            ("client_id", loginClientID),
+            ("client_secret", loginClientSecret),
+            ("response_type", "token"),
+            ("state", state)
+        ]
+        let body = form.map { formEncode($0.0) + "=" + formEncode($0.1) }.joined(separator: "&")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 20
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.setValue("okhttp/4.9.0", forHTTPHeaderField: "User-Agent")
+        req.httpBody = Data(body.utf8)
+
+        URLSession.shared.dataTask(with: req) { data, _, err in
+            if let err = err {
+                let msg = "网络错误：\(err.localizedDescription)"
+                DispatchQueue.main.async { completion(.failure(LLBError.network(msg))) }
+                return
+            }
+            let raw = data ?? Data()
+            var json = LLBAPI.parseJSON(raw)
+            if let j = json, let sd = j["sd"] as? String {
+                json = LLBAPI.decodeSD(sd)
+            }
+            guard let j = json else {
+                DispatchQueue.main.async { completion(.failure(LLBError.badResponse)) }
+                return
+            }
+            let tk = LLBAPI.findToken(j)
+            if !tk.isEmpty {
+                DispatchQueue.main.async { completion(.success(tk)) }
+            } else {
+                let msg = LLBAPI.errorText(j)
+                DispatchQueue.main.async { completion(.failure(LLBError.api(msg))) }
+            }
+        }.resume()
+    }
+
     // MARK: 车辆信息
 
     /// 车辆信息：`/sgmw/userCarRelation/queryDefaultCarStatus`（body `{}`，取默认车辆）。
@@ -4569,8 +4726,16 @@ final class LLBStore: ObservableObject {
     @Published var note = ""
     /// 1.85：昨日行驶里程（公里，`/car/yesterday/mileage` 的 `data.trip`；读不到为空）
     @Published var yesterdayTrip = ""
+    /// 1.87：账号密码登录中 / 登录错误（直接显示在登录框下方）
+    @Published var loggingIn = false
+    @Published var loginError = ""
+    /// 1.87：充电详情弹层请求。`refresh()` 发现「没充 → 充电中」时置 true，
+    /// 主页（或正在看车辆信息页时由该页）弹一次后清掉；手动点「充电详情」也可置 true。
+    @Published var showChargeSheet = false
 
     private var lastFetch: Date?
+    /// 上一次读到的充电状态：只在 false/nil → true 时自动弹，已在充电不重复弹
+    private var lastCharging: Bool?
 
     init() {
         token = Store.shared.llbToken
@@ -4592,12 +4757,59 @@ final class LLBStore: ObservableObject {
         token = v
         lastFetch = nil
         note = ""
+        loginError = ""
         if v.isEmpty {
             status = nil
             reserve = nil
             yesterdayTrip = ""
+            lastCharging = nil
+            showChargeSheet = false
             Store.shared.llbVin = ""
         }
+    }
+
+    // MARK: 1.87 账号密码登录 / 退出
+
+    /// 用菱菱邦（五菱）账号手机号 + 密码登录，成功后自动拿 Access Token：
+    /// Token 存 `Store.llbToken`（与手动粘贴一样），手机号存 `Store.llbMobile` 回填，
+    /// 密码只进系统 Keychain（`Keychain.set`，ThisDeviceOnly，不随备份走）。
+    func login(mobile: String, password: String, done: @escaping (Bool) -> Void) {
+        guard !loggingIn else { done(false); return }
+        let m = mobile.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !m.isEmpty, !password.isEmpty else {
+            loginError = "请填写手机号和密码"
+            done(false)
+            return
+        }
+        loggingIn = true
+        loginError = ""
+        LLBAPI.login(mobile: m, password: password) { [weak self] res in
+            guard let self = self else { return }
+            self.loggingIn = false
+            switch res {
+            case .success(let tk):
+                self.setToken(tk)
+                Store.shared.llbMobile = m
+                Keychain.set(m, for: Keychain.mobileKey)
+                Keychain.set(password, for: Keychain.passwordKey)
+                self.loginError = ""
+                self.refresh()
+                done(true)
+            case .failure(let err):
+                self.loginError = err.localizedDescription
+                done(false)
+            }
+        }
+    }
+
+    /// 断开并清掉本机保存的账号信息（Token / 手机号 / Keychain 里的密码 / 小组件读数）
+    func logout() {
+        setToken("")
+        Keychain.delete(Keychain.mobileKey)
+        Keychain.delete(Keychain.passwordKey)
+        Store.shared.llbMobile = ""
+        SharedKit.saveLLB(.empty)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     /// 页面出现时调：没读过或超过 2 分钟就自动读一次
@@ -4607,46 +4819,83 @@ final class LLBStore: ObservableObject {
         refresh()
     }
 
-    /// 读车辆信息，成功后紧接着读预约设置
+    /// 读车辆信息 + 昨日里程 + 预约充电，全部拿完一次性提交（1.87）。
+    ///
+    /// 以前是 `status` 先到先赋值、`yesterdayTrip` 和 `reserve` 再各来一次：
+    /// 卡片会在同一秒里被重算三四遍，主页刷新时「车辆信息」标题和数字叠在一起闪。
+    /// 现在三个请求都回来后才动 `@Published`，界面只重绘一次。
     func refresh() {
         guard configured, !loading else { return }
         loading = true
         note = ""
-        LLBAPI.fetchStatus(token: token) { [weak self] res in
+        let tk = token
+        LLBAPI.fetchStatus(token: tk) { [weak self] res in
             guard let self = self else { return }
             switch res {
             case .failure(let err):
                 self.loading = false
                 self.note = "✗ " + err.localizedDescription
             case .success(let st):
-                self.status = st
-                self.lastFetch = Date()
                 if !st.vin.isEmpty { Store.shared.llbVin = st.vin }
                 let v = st.vin.isEmpty ? Store.shared.llbVin : st.vin
                 if v.isEmpty {
-                    self.loading = false
-                    self.note = "✓ 车辆信息已更新（没拿到 VIN，预约未读）"
+                    self.commit(st: st, trip: "", rv: nil, keepReserve: true,
+                                note: "✓ 车辆信息已更新（没拿到 VIN，预约未读）")
                     return
                 }
-                LLBAPI.fetchYesterday(token: self.token, vin: v) { r3 in
-                    if case .success(let trip) = r3 {
-                        self.yesterdayTrip = trip
-                    } else {
-                        self.yesterdayTrip = ""
-                    }
-                    LLBAPI.fetchReserve(token: self.token, vin: v) { r2 in
-                        self.loading = false
+                LLBAPI.fetchYesterday(token: tk, vin: v) { r3 in
+                    var trip = ""
+                    if case .success(let t) = r3 { trip = t }
+                    LLBAPI.fetchReserve(token: tk, vin: v) { r2 in
                         switch r2 {
                         case .failure(let err):
-                            self.note = "✓ 车辆信息已更新 · 预约读取失败：" + err.localizedDescription
+                            self.commit(st: st, trip: trip, rv: nil, keepReserve: true,
+                                        note: "✓ 车辆信息已更新 · 预约读取失败：" + err.localizedDescription)
                         case .success(let rv):
-                            self.reserve = rv
-                            self.note = "✓ 已更新"
+                            self.commit(st: st, trip: trip, rv: rv, keepReserve: false,
+                                        note: "✓ 已更新")
                         }
                     }
                 }
             }
         }
+    }
+
+    /// 一次性提交一次刷新结果（主线程回调里调）。
+    private func commit(st: LLBStatus, trip: String, rv: LLBReserve?, keepReserve: Bool, note: String) {
+        if !trip.isEmpty || !keepReserve { yesterdayTrip = trip }
+        if let rv = rv { reserve = rv }
+        status = st
+        lastFetch = Date()
+        loading = false
+        self.note = note
+        pushWidget(st)
+        // 充电状态「没充 → 充电中」才自动弹充电详情；已在充电时刷新不重复弹
+        let now = st.isCharging
+        if now && lastCharging != true {
+            showChargeSheet = true
+        }
+        lastCharging = now
+    }
+
+    /// 把最新车况写进 App Group，供「车辆信息」桌面小组件显示。
+    private func pushWidget(_ st: LLBStatus) {
+        var info = SharedKit.LLBInfo()
+        info.carName = st.carName
+        info.health = st.batteryHealth
+        info.remainingEnergy = st.remainingEnergy
+        info.batteryTemp = st.batteryTemp
+        info.motorTemp = st.motorTemp
+        info.invTemp = st.invTemp
+        info.voltage = st.voltage
+        info.lowBatVol = st.lowBatVol
+        info.current = st.current
+        info.charging = st.charging
+        info.soc = st.soc
+        info.range = st.range
+        info.updatedAt = Date().timeIntervalSince1970
+        SharedKit.saveLLB(info)
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     /// 只重读预约设置（保存 / 取消之后调）
@@ -5686,7 +5935,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1149a"
+    static let buildTag = "b1150a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -10445,6 +10694,8 @@ enum AppLogo {
 /// 分隔只用 1px 细线，不加投影。
 struct MainView: View {
     @EnvironmentObject var e: AutoEngine
+    /// 1.87：B 账号车况（充电时自动弹「充电详情」）
+    @ObservedObject private var llb = LLBStore.shared
 
     @State private var showSettings = false
     @State private var showEngine = false
@@ -10648,6 +10899,10 @@ struct MainView: View {
         pullFired = true
         e.log("▶ 下拉刷新")
         e.manualRefresh()
+        // 1.87：下拉也顺手刷新一次菱菱邦车况（有登录才刷；卡片里走一次性提交，不会闪）
+        if llb.configured && !llb.loading {
+            llb.refresh()
+        }
     }
 
     private var pullProbe: some View {
@@ -10768,6 +11023,9 @@ struct MainView: View {
                 }
             }
             .background(UI.bg.ignoresSafeArea())
+            .sheet(isPresented: $llb.showChargeSheet) {
+                ChargeDetailSheet().appTheme()
+            }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -12193,24 +12451,58 @@ struct LLBExtraCell: View {
     }
 }
 
-/// 主页上的「车辆信息」卡（1.84）：3×3 九项 + 1.86 追加 8 格 + 底部一行预约充电状态，整块可点。
+/// 1.87：九项网格（3 列 × 3 行），用固定 HStack 排，不再用 LazyVGrid。
+///
+/// 原来卡片外层是 Button、里面塞 LazyVGrid + 条件内容，数据一变容器重算，
+/// 懒加载网格会慢一拍复用旧格子——视频里「车辆信息」标题和 68,180 叠在一起、
+/// 数字闪跳就是这么来的。固定行列表没有复用，宽度平分也更稳。
+struct LLBGrid9: View {
+    let st: LLBStatus
+    var spacing: CGFloat = 14
+    var colSpacing: CGFloat = 10
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            ForEach(0..<3, id: \.self) { r in
+                HStack(alignment: .top, spacing: colSpacing) {
+                    ForEach(0..<3, id: \.self) { c in
+                        LLBStatCell(item: LLBItem.all[r * 3 + c], st: st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 1.87：另外 8 格（4 列 × 2 行）的固定网格，同上不用 LazyVGrid。
+struct LLBGrid8: View {
+    let st: LLBStatus
+    let trip: String
+    var spacing: CGFloat = 14
+    var colSpacing: CGFloat = 10
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: spacing) {
+            ForEach(0..<2, id: \.self) { r in
+                HStack(alignment: .top, spacing: colSpacing) {
+                    ForEach(0..<4, id: \.self) { c in
+                        LLBExtraCell(item: LLBExtraItem.all[r * 4 + c], st: st, trip: trip)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 主页上的「车辆信息」卡（1.84）：3×3 九项 + 1.86 追加 8 格 + 底部一行预约充电状态，
+/// 整块可点进详情页；右上角「采集 HH:mm ↻ ›」里的 ↻ 是 1.87 新增的手动刷新按钮。
+///
+/// 1.87 起外层不再用 Button 包住整张卡，改成 contentShape + onTapGesture：
+/// Button 里套 Button（刷新按钮）在 iOS 14 只会响应外层，而且 Button 的 label
+/// 里带条件内容时刷新容易出现文字重叠的残影。
 struct VehicleInfoCard: View {
     @ObservedObject var llb = LLBStore.shared
     var onOpen: () -> Void = {}
-
-    private static let columns: [GridItem] = [
-        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
-        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
-        GridItem(.flexible(), spacing: 10, alignment: .topLeading)
-    ]
-
-    /// 1.86：8 个新数据用 4 列（两行正好 8 格）
-    static let columnsExtra: [GridItem] = [
-        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
-        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
-        GridItem(.flexible(), spacing: 10, alignment: .topLeading),
-        GridItem(.flexible(), spacing: 10, alignment: .topLeading)
-    ]
 
     init(onOpen: @escaping () -> Void = {}) {
         self.onOpen = onOpen
@@ -12249,69 +12541,77 @@ struct VehicleInfoCard: View {
     }
 
     var body: some View {
-        Button(action: {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Text("车辆信息")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundColor(UI.text)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(trailingText)
+                    .font(.system(size: 11))
+                    .foregroundColor(trailingColor)
+                    .lineLimit(1)
+                if llb.configured {
+                    Button(action: {
+                        Haptic.tap()
+                        llb.refresh()
+                    }) {
+                        Group {
+                            if llb.loading {
+                                ProgressView()
+                                    .progressViewStyle(CircularProgressViewStyle(tint: UI.dim))
+                                    .scaleEffect(0.55)
+                            } else {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(UI.accent)
+                            }
+                        }
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    .disabled(llb.loading)
+                    .accessibilityLabel("刷新车辆信息")
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(UI.dim.opacity(0.55))
+            }
+
+            if llb.configured, let st = llb.status {
+                LLBGrid9(st: st, spacing: 14, colSpacing: 10)
+                Rectangle().fill(UI.line).frame(height: 1)
+                LLBGrid8(st: st, trip: llb.yesterdayTrip, spacing: 14, colSpacing: 10)
+                Rectangle().fill(UI.line).frame(height: 1)
+                HStack(spacing: 6) {
+                    Text("预约充电")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(UI.text)
+                    Spacer(minLength: 4)
+                    Text(reserveText)
+                        .font(.system(size: 13))
+                        .foregroundColor(reserveColor)
+                }
+            } else if llb.configured {
+                Text(llb.loading ? "正在读取车辆信息…" : (llb.note.isEmpty ? "点一下读取车辆信息与预约充电" : llb.note))
+                    .font(.system(size: 12))
+                    .foregroundColor(llb.note.hasPrefix("✗") ? UI.warn : UI.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                Text("点这里登录菱菱邦账号，显示车辆信息与预约充电")
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.dim)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())
+        .onTapGesture {
             Haptic.tap()
             onOpen()
-        }) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
-                    Text("车辆信息")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(UI.text)
-                    if llb.loading {
-                        ProgressView()
-                            .progressViewStyle(CircularProgressViewStyle(tint: UI.dim))
-                            .scaleEffect(0.55)
-                            .frame(width: 12, height: 12)
-                    }
-                    Spacer(minLength: 4)
-                    Text(trailingText)
-                        .font(.system(size: 11))
-                        .foregroundColor(trailingColor)
-                        .lineLimit(1)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(UI.dim.opacity(0.55))
-                }
-
-                if llb.configured, let st = llb.status {
-                    LazyVGrid(columns: VehicleInfoCard.columns, alignment: .leading, spacing: 14) {
-                        ForEach(0..<LLBItem.all.count, id: \.self) { i in
-                            LLBStatCell(item: LLBItem.all[i], st: st)
-                        }
-                    }
-                    Rectangle().fill(UI.line).frame(height: 1)
-                    LazyVGrid(columns: VehicleInfoCard.columnsExtra, alignment: .leading, spacing: 14) {
-                        ForEach(0..<LLBExtraItem.all.count, id: \.self) { i in
-                            LLBExtraCell(item: LLBExtraItem.all[i], st: st, trip: llb.yesterdayTrip)
-                        }
-                    }
-                    Rectangle().fill(UI.line).frame(height: 1)
-                    HStack(spacing: 6) {
-                        Text("预约充电")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(UI.text)
-                        Spacer(minLength: 4)
-                        Text(reserveText)
-                            .font(.system(size: 13))
-                            .foregroundColor(reserveColor)
-                    }
-                } else if llb.configured {
-                    Text(llb.note.isEmpty ? "点一下读取车辆信息与预约充电" : llb.note)
-                        .font(.system(size: 12))
-                        .foregroundColor(llb.note.hasPrefix("✗") ? UI.warn : UI.dim)
-                        .fixedSize(horizontal: false, vertical: true)
-                } else {
-                    Text("点这里填入菱菱邦 Access Token，显示车辆信息与预约充电")
-                        .font(.system(size: 12))
-                        .foregroundColor(UI.dim)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(PressableStyle())
         .onAppear {
             llb.refreshIfStale()
         }
@@ -12323,6 +12623,8 @@ struct VehicleInfoPage: View {
     @ObservedObject var llb = LLBStore.shared
     @State private var showReserve = false
     @State private var showCancel = false
+    /// 1.87：本页手动打开的充电详情（弹层里再弹，不能挂主页那个）
+    @State private var showCharge = false
 
     var body: some View {
         ScrollView {
@@ -12347,10 +12649,25 @@ struct VehicleInfoPage: View {
                                 .cancel(Text("返回"))
                             ])
             }
+            .sheet(isPresented: $showCharge) {
+                ChargeDetailSheet().appTheme()
+            }
         }
         .background(UI.bg.ignoresSafeArea())
         .onAppear {
+            // 1.87：如果主页那边已经挂起「充电详情」请求（比如刚插枪），在本页接住；
+            // 否则主页与弹层同时抢一个 sheet，iOS 14 只会弹一个。
+            if llb.showChargeSheet {
+                llb.showChargeSheet = false
+                showCharge = true
+            }
             llb.refreshIfStale()
+        }
+        .onChange(of: llb.showChargeSheet) { on in
+            if on {
+                llb.showChargeSheet = false
+                showCharge = true
+            }
         }
     }
 
@@ -12380,17 +12697,9 @@ struct VehicleInfoPage: View {
                 }
 
                 if let st = llb.status {
-                    LazyVGrid(columns: VehicleInfoCard.columnsForPage, alignment: .leading, spacing: 16) {
-                        ForEach(0..<LLBItem.all.count, id: \.self) { i in
-                            LLBStatCell(item: LLBItem.all[i], st: st)
-                        }
-                    }
+                    LLBGrid9(st: st, spacing: 16, colSpacing: 12)
                     Rectangle().fill(UI.line).frame(height: 1)
-                    LazyVGrid(columns: VehicleInfoCard.columnsExtra, alignment: .leading, spacing: 14) {
-                        ForEach(0..<LLBExtraItem.all.count, id: \.self) { i in
-                            LLBExtraCell(item: LLBExtraItem.all[i], st: st, trip: llb.yesterdayTrip)
-                        }
-                    }
+                    LLBGrid8(st: st, trip: llb.yesterdayTrip, spacing: 14, colSpacing: 10)
                     Text(subline(st))
                         .font(.system(size: 11))
                         .foregroundColor(UI.dim)
@@ -12444,7 +12753,24 @@ struct VehicleInfoPage: View {
     private var chargeCard: some View {
         Card {
             VStack(alignment: .leading, spacing: 12) {
-                SectionTitle(text: "充电")
+                HStack(spacing: 8) {
+                    SectionTitle(text: "充电")
+                    Spacer(minLength: 4)
+                    Button(action: {
+                        Haptic.tap()
+                        llb.showChargeSheet = true
+                    }) {
+                        HStack(spacing: 3) {
+                            Text("充电详情")
+                                .font(.system(size: 12, weight: .medium))
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundColor(UI.accent)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                }
 
                 HStack(spacing: 8) {
                     Circle().fill(chargeDot).frame(width: 7, height: 7)
@@ -12509,76 +12835,222 @@ struct VehicleInfoPage: View {
     }
 }
 
-extension VehicleInfoCard {
-    /// 详情页用：三等分列，单元格更宽
-    static let columnsForPage: [GridItem] = [
-        GridItem(.flexible(), spacing: 12, alignment: .topLeading),
-        GridItem(.flexible(), spacing: 12, alignment: .topLeading),
-        GridItem(.flexible(), spacing: 12, alignment: .topLeading)
-    ]
-}
-
-/// 菱菱邦账号卡：粘贴 / 清除 Access Token。
+/// 菱菱邦账号卡（1.87 改成原版截图样式）：
+/// 「登录方式 / 使用手机号和密码自动获取 API Token」+ 分段「API Token ｜ 账号密码」。
+///
+/// - 账号密码：手机号 + 密码（SecureField）→ `LLBStore.login` 调登录接口自动拿 Token，
+///   成功后 Token 照旧存本机，密码只存系统 Keychain；
+/// - API Token：保留原来的手动粘贴方式，两个入口二选一；
+/// - 已连接时只显示状态与「断开」。
 struct LLBAccountCard: View {
     @ObservedObject var llb = LLBStore.shared
-    @State private var draft = ""
+    @State private var mode = 1              // 0 API Token / 1 账号密码
+    @State private var draft = ""            // API Token 草稿
+    @State private var mobile = ""
+    @State private var password = ""
+    @State private var preloaded = false
 
     private var draftTrimmed: String {
         return draft.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var mobileTrimmed: String {
+        return mobile.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canLogin: Bool {
+        return !mobileTrimmed.isEmpty && !password.isEmpty && !llb.loggingIn
+    }
+
+    /// 139****1234：只露前 3 后 4
+    private static func masked(_ s: String) -> String {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.count >= 7 {
+            let head = t.prefix(3)
+            let tail = t.suffix(4)
+            return "\(head)****\(tail)"
+        }
+        return t
+    }
+
     var body: some View {
         Card {
-            VStack(alignment: .leading, spacing: 10) {
-                SectionTitle(text: "菱菱邦账号（52Car 渠道）")
-
-                if llb.configured {
-                    HStack(spacing: 8) {
-                        Circle().fill(UI.ok).frame(width: 6, height: 6)
-                        Text("已连接 · Token 只存在本机")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundColor(UI.text)
-                        Spacer(minLength: 4)
-                        Button("断开") {
-                            Haptic.tap()
-                            llb.setToken("")
-                            draft = ""
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundColor(UI.bad)
-                    }
-                    Text("第二账号只用来读车辆信息与预约充电；A 账号、蓝牙、自动开关锁都不受影响，退出 A 账号也不会清掉它。")
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("登录方式")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundColor(UI.text)
+                    Text("使用手机号和密码自动获取 API Token")
                         .font(.system(size: 11))
                         .foregroundColor(UI.dim)
                         .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if llb.configured {
+                    connectedBlock
                 } else {
-                    Text("在 52Car 里登录菱菱邦账号后，把 Access Token 贴到这里，就能读车辆信息与预约充电。与 A 账号互不影响。")
-                        .font(.system(size: 12))
-                        .foregroundColor(UI.dim)
-                        .fixedSize(horizontal: false, vertical: true)
+                    Picker("", selection: $mode) {
+                        Text("API Token").tag(0)
+                        Text("账号密码").tag(1)
+                    }
+                    .pickerStyle(SegmentedPickerStyle())
 
-                    TextField("粘贴 Access Token", text: $draft)
-                        .font(.system(size: 12, design: .monospaced))
-                        .foregroundColor(UI.text)
-                        .autocapitalization(.none)
-                        .disableAutocorrection(true)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 9)
-                        .background(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(UI.cardHi)
-                        )
-
-                    PillButton(title: "保存并读取",
-                               icon: "checkmark.circle",
-                               color: UI.accent,
-                               enabled: !draftTrimmed.isEmpty) {
-                        let t = draftTrimmed
-                        llb.setToken(t)
-                        draft = ""
-                        llb.refresh()
+                    if mode == 0 {
+                        tokenBlock
+                    } else {
+                        passwordBlock
                     }
                 }
+            }
+        }
+        .onAppear {
+            // 回填上次登录的手机号与 Keychain 里的密码（只回填一次，避免覆盖正在输入的内容）
+            if !preloaded {
+                preloaded = true
+                if mobile.isEmpty { mobile = Store.shared.llbMobile }
+                if password.isEmpty { password = Keychain.get(Keychain.passwordKey) }
+            }
+        }
+    }
+
+    // MARK: 已连接
+
+    private var connectedBlock: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Circle().fill(UI.ok).frame(width: 6, height: 6)
+                Text("已连接 · Token 只存在本机")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(UI.text)
+                Spacer(minLength: 4)
+                Button("断开") {
+                    Haptic.tap()
+                    llb.logout()
+                    draft = ""
+                    mobile = ""
+                    password = ""
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(UI.bad)
+            }
+            if !Store.shared.llbMobile.isEmpty {
+                Text("账号 " + LLBAccountCard.masked(Store.shared.llbMobile))
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.dim)
+            }
+            Text("第二账号只用来读车辆信息、预约充电和充电详情；A 账号、蓝牙、自动开关锁都不受影响，退出 A 账号也不会清掉它。")
+                .font(.system(size: 11))
+                .foregroundColor(UI.dim)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: 账号密码登录
+
+    private var passwordBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            fieldBox {
+                TextField("手机号", text: $mobile)
+                    .keyboardType(.numberPad)
+                    .textContentType(.telephoneNumber)
+                    .font(.system(size: 14))
+                    .foregroundColor(UI.text)
+                    .accentColor(UI.accent)
+            }
+
+            fieldBox {
+                SecureField("密码", text: $password)
+                    .textContentType(.password)
+                    .font(.system(size: 14))
+                    .foregroundColor(UI.text)
+                    .accentColor(UI.accent)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                tipRow("1", "使用五菱账号的手机号和密码登录")
+                tipRow("2", "登录成功后会自动获取并保存 API Token")
+                tipRow("3", "密码将存入系统 Keychain")
+            }
+            .padding(10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(UI.cardHi)
+            )
+
+            if !llb.loginError.isEmpty {
+                Text("✗ " + llb.loginError)
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.warn)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            PillButton(title: llb.loggingIn ? "登录中…" : "登录并获取 Token",
+                       icon: "arrow.right.circle",
+                       color: UI.accent,
+                       enabled: canLogin) {
+                let m = mobileTrimmed
+                let p = password
+                llb.login(mobile: m, password: p) { ok in
+                    if ok {
+                        password = ""
+                        draft = ""
+                    }
+                }
+            }
+        }
+    }
+
+    private func fieldBox<V: View>(@ViewBuilder _ content: () -> V) -> some View {
+        content()
+            .padding(.horizontal, 10)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(UI.cardHi)
+            )
+    }
+
+    private func tipRow(_ n: String, _ text: String) -> some View {
+        HStack(alignment: .top, spacing: 6) {
+            Text(n + ".")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(UI.dim)
+                .frame(width: 12, alignment: .leading)
+            Text(text)
+                .font(.system(size: 11))
+                .foregroundColor(UI.dim)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    // MARK: 手动粘贴 API Token
+
+    private var tokenBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("在 52Car 里登录菱菱邦账号后，把 Access Token 贴到这里，就能读车辆信息与预约充电。与 A 账号互不影响。")
+                .font(.system(size: 12))
+                .foregroundColor(UI.dim)
+                .fixedSize(horizontal: false, vertical: true)
+
+            fieldBox {
+                TextField("粘贴 Access Token", text: $draft)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundColor(UI.text)
+                    .autocapitalization(.none)
+                    .disableAutocorrection(true)
+                    .accentColor(UI.accent)
+            }
+
+            PillButton(title: "保存并读取",
+                       icon: "checkmark.circle",
+                       color: UI.accent,
+                       enabled: !draftTrimmed.isEmpty) {
+                let t = draftTrimmed
+                llb.setToken(t)
+                draft = ""
+                llb.refresh()
             }
         }
     }
@@ -12773,6 +13245,254 @@ struct ReserveChargeSheet: View {
                 }
             }
         }
+    }
+}
+
+/// 1.87：充电详情弹层（对齐 52Car 原版充电时自动弹出的那张卡）。
+///
+/// 什么时候弹：`LLBStore.refresh()` 读到「没充 → 充电中」时把 `showChargeSheet`
+/// 置 true，主页自动弹出；已在充电时刷新不会重复弹（可随时从「充电 → 充电详情」再打开）。
+///
+/// 字段映射（全部来自 `LLBStatus`，没有的按原版显示 `-`）：
+/// - 当前电量环形进度 = `batterySoc`（截到 0~100）
+/// - 充电中状态 = `charging == "1" || vecChrgingSts == "1"`
+/// - 充电类型：接口没给专门字段，按电压/电流粗分（>450V 或 ≥30A 算快充，否则慢充）
+/// - 电流 `current` A / 电压 `voltage` V / 功率 = 电压×电流÷1000 kW
+/// - 剩余时间：接口没有预计充满时间，固定 `-`（满电显示「已充满」）
+/// - 电池信息：电池健康度 `batSOH`、插枪状态、电池剩余度数 `leftBatteryPower`、
+///   电池温度 `batAvgTemp`、小电瓶电压 `lowBatVol`、昨日行驶里程 `yesterdayTrip`
+struct ChargeDetailSheet: View {
+    @ObservedObject var llb = LLBStore.shared
+    @Environment(\.presentationMode) private var pm
+
+    private var st: LLBStatus { return llb.status ?? LLBStatus() }
+    private var isCharging: Bool { return st.isCharging }
+
+    private var socValue: Double {
+        let t = st.soc.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let v = Double(t) else { return 0 }
+        return min(max(v, 0), 100)
+    }
+
+    private var socText: String {
+        let t = st.soc.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "--" }
+        if socValue == socValue.rounded() { return String(format: "%.0f", socValue) }
+        return String(format: "%.1f", socValue)
+    }
+
+    private var statusText: String {
+        if isCharging { return "充电中" }
+        if st.plugState == 1 { return "已插枪" }
+        return "未插枪"
+    }
+
+    private var currentText: String {
+        let v = LLBStatCell.num(st.current, decimals: 1)
+        return v == "—" ? "—" : v + " A"
+    }
+
+    private var voltageText: String {
+        let v = LLBStatCell.num(st.voltage, decimals: 1)
+        return v == "—" ? "—" : v + " V"
+    }
+
+    private var powerText: String {
+        guard let v = Double(st.voltage.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let a = Double(st.current.trimmingCharacters(in: .whitespacesAndNewlines)),
+              v > 0, a > 0 else { return "—" }
+        return String(format: "%.1f kW", v * a / 1000.0)
+    }
+
+    private var chargeKind: String {
+        let v = Double(st.voltage.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let a = Double(st.current.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        if v > 450 || a >= 30 { return "快充" }
+        return "慢充"
+    }
+
+    private var remainText: String {
+        if socValue >= 100 { return "已充满" }
+        return "-"
+    }
+
+    private var infoRows: [(String, String)] {
+        let h = LLBStatCell.num(st.batteryHealth, decimals: -1)
+        let energy = LLBStatCell.num(st.remainingEnergy, decimals: -1)
+        let bt = LLBStatCell.num(st.batteryTemp, decimals: 0)
+        let lv = LLBStatCell.num(st.lowBatVol, decimals: 1)
+        let trip = llb.yesterdayTrip.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [
+            ("电池健康度", h == "—" ? "—" : h + "%"),
+            ("插枪状态", st.plugState == 1 ? "已插枪" : "未插枪"),
+            ("电池剩余度数", energy == "—" ? "—" : energy + " 度"),
+            ("电池温度", bt == "—" ? "—" : bt + "℃"),
+            ("小电瓶电压", lv == "—" ? "—" : lv + " V"),
+            ("昨日行驶里程", trip.isEmpty ? "—" : LLBExtraCell.grouped(trip) + " km")
+        ]
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Capsule()
+                .fill(UI.line)
+                .frame(width: 36, height: 4)
+                .padding(.top, 8)
+                .padding(.bottom, 10)
+
+            HStack {
+                Text("充电详情")
+                    .font(.system(size: 17, weight: .bold))
+                    .foregroundColor(UI.text)
+                Spacer(minLength: 4)
+                Button(action: {
+                    Haptic.tap()
+                    pm.wrappedValue.dismiss()
+                }) {
+                    Text("收起")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(UI.accent)
+                        .padding(.vertical, 4)
+                        .padding(.leading, 12)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(PlainButtonStyle())
+            }
+            .padding(.horizontal, 18)
+            .padding(.bottom, 10)
+
+            ScrollView {
+                VStack(spacing: 14) {
+                    Card {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(alignment: .center, spacing: 16) {
+                                ring
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(isCharging ? UI.ok : UI.dim)
+                                            .frame(width: 7, height: 7)
+                                        Text(statusText)
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundColor(isCharging ? UI.ok : UI.dim)
+                                    }
+                                    Text(st.carName.isEmpty ? "车辆" : st.carName)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(UI.dim)
+                                        .lineLimit(1)
+                                    Text(isCharging ? "正在给动力电池充电" : "当前未充电")
+                                        .font(.system(size: 11))
+                                        .foregroundColor(UI.dim)
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+
+                            Rectangle().fill(UI.line).frame(height: 1)
+
+                            VStack(spacing: 12) {
+                                HStack(alignment: .top, spacing: 10) {
+                                    kv("充电类型", chargeKind)
+                                    kv("当前电流", currentText)
+                                }
+                                HStack(alignment: .top, spacing: 10) {
+                                    kv("当前电压", voltageText)
+                                    kv("充电功率", powerText)
+                                }
+                                HStack(alignment: .top, spacing: 10) {
+                                    kv("剩余时间", remainText)
+                                    Color.clear.frame(maxWidth: .infinity, maxHeight: 1)
+                                }
+                            }
+
+                            Rectangle().fill(UI.line).frame(height: 1)
+
+                            Text("电池信息")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(UI.text)
+
+                            VStack(spacing: 0) {
+                                ForEach(0..<infoRows.count, id: \.self) { i in
+                                    if i > 0 {
+                                        Rectangle().fill(UI.line).frame(height: 1)
+                                    }
+                                    infoRow(infoRows[i].0, infoRows[i].1)
+                                }
+                            }
+                        }
+                    }
+
+                    if !llb.note.isEmpty && llb.note.hasPrefix("✗") {
+                        Text(llb.note)
+                            .font(.system(size: 11))
+                            .foregroundColor(UI.warn)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 4)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
+            }
+        }
+        .background(UI.bg.ignoresSafeArea())
+        .accentColor(UI.accent)
+    }
+
+    // MARK: 环形电量
+
+    private var ring: some View {
+        ZStack {
+            Circle()
+                .stroke(UI.line, lineWidth: 8)
+            Circle()
+                .trim(from: 0, to: CGFloat(socValue / 100.0))
+                .stroke(UI.ok, style: StrokeStyle(lineWidth: 8, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            VStack(spacing: 0) {
+                Text(socText + (socText == "--" ? "" : "%"))
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundColor(UI.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.55)
+                Text("当前电量")
+                    .font(.system(size: 9))
+                    .foregroundColor(UI.dim)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+        }
+        .frame(width: 84, height: 84)
+    }
+
+    private func kv(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundColor(UI.dim)
+                .lineLimit(1)
+            Text(value)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(UI.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func infoRow(_ label: String, _ value: String) -> some View {
+        HStack(spacing: 8) {
+            Text(label)
+                .font(.system(size: 13))
+                .foregroundColor(UI.dim)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(UI.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+        }
+        .padding(.vertical, 9)
     }
 }
 
