@@ -54,8 +54,8 @@ targets:
       properties:
         CFBundleDisplayName: 五菱控车
         CFBundleName: SXKC
-        CFBundleShortVersionString: "1.49"
-        CFBundleVersion: "49"
+        CFBundleShortVersionString: "1.86"
+        CFBundleVersion: "86"
         CFBundleDevelopmentRegion: zh_CN
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
@@ -107,8 +107,8 @@ targets:
       path: SXKC/SXKCWidgetInfo.plist
       properties:
         CFBundleDisplayName: 五菱控车小组件
-        CFBundleShortVersionString: "1.49"
-        CFBundleVersion: "49"
+        CFBundleShortVersionString: "1.86"
+        CFBundleVersion: "86"
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
     settings:
