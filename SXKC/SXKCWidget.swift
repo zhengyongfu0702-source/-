@@ -378,6 +378,16 @@ struct LLBWidgetView: View {
         return "刷新 " + f.string(from: Date(timeIntervalSince1970: info.updatedAt))
     }
 
+    /// 1.93：车名 · 车锁 · 上电/充电中的一行副标题（没有的项不拼）
+    private var statusLine: String {
+        var parts: [String] = [info.carName.isEmpty ? "五菱 k-car" : info.carName]
+        if info.locked == "1" { parts.append("已锁车") }
+        else if info.locked == "0" { parts.append("未锁车") }
+        if info.charging == "1" { parts.append("充电中") }
+        else if !info.powerText.isEmpty { parts.append(info.powerText) }
+        return parts.joined(separator: " · ")
+    }
+
     private struct Cell {
         let label: String
         let value: String
@@ -471,10 +481,11 @@ struct LLBWidgetView: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundColor(ink)
                         .lineLimit(1)
-                    Text(info.carName.isEmpty ? "五菱 k-car" : info.carName)
+                    Text(statusLine)
                         .font(.system(size: 10.5))
                         .foregroundColor(dim)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.75)
                 }
                 Spacer(minLength: 4)
                 Text(refreshText)

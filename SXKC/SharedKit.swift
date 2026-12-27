@@ -101,6 +101,10 @@ enum SharedKit {
         var charging = ""
         var soc = ""
         var range = ""
+        /// 1.93：车锁（"1" 已锁 / "0" 未锁）、上电/充电状态文案、总里程
+        var locked = ""
+        var powerText = ""
+        var mileage = ""
         /// 主 App 最近一次读到车况的时刻（秒级时间戳）；0 = 还没读过
         var updatedAt: Double = 0
 
@@ -110,6 +114,7 @@ enum SharedKit {
         enum CodingKeys: String, CodingKey {
             case carName, health, remainingEnergy, batteryTemp, motorTemp, invTemp
             case voltage, lowBatVol, current, charging, soc, range, updatedAt
+            case locked, powerText, mileage
         }
 
         // 缺字段的旧数据也能解出来（以后加字段不会把旧缓存读崩）
@@ -129,6 +134,9 @@ enum SharedKit {
             charging = (try? c.decode(String.self, forKey: .charging)) ?? ""
             soc = (try? c.decode(String.self, forKey: .soc)) ?? ""
             range = (try? c.decode(String.self, forKey: .range)) ?? ""
+            locked = (try? c.decode(String.self, forKey: .locked)) ?? ""
+            powerText = (try? c.decode(String.self, forKey: .powerText)) ?? ""
+            mileage = (try? c.decode(String.self, forKey: .mileage)) ?? ""
             updatedAt = (try? c.decode(Double.self, forKey: .updatedAt)) ?? 0
         }
 
@@ -144,6 +152,9 @@ enum SharedKit {
             x.voltage = "10.9"
             x.lowBatVol = "12.4"
             x.current = "0"
+            x.locked = "1"
+            x.powerText = "未上电"
+            x.mileage = "68181"
             x.updatedAt = 1
             return x
         }
