@@ -2297,6 +2297,11 @@ enum StoreKey {
     static let llbReserveCache = "llb_reserve_cache"
     /// 缓存写入时刻（秒级时间戳），用来显示「上次数据 · 已缓存 xx」
     static let llbCacheAt = "llb_cache_at"
+
+    // MARK: 2.12 A 账号车况本地缓存（冷启动直接显示上次锁态 / 车机在线 / 车况，避免「未锁车→已锁车」闪变）
+
+    /// A 账号车况快照缓存（JSON：Car + armed + armedKnown + vehStateText）
+    static let aCarStateCache = "a_car_state_cache"
 }
 
 /// 1.96：菱菱邦账号槽（账号一 / 二 / 三 / 四）
@@ -2739,6 +2744,47 @@ final class Store {
         d.removeObject(forKey: StoreKey.llbReserveCache)
         d.removeObject(forKey: StoreKey.llbCacheAt)
     }
+
+    // MARK: - 2.12 A 账号车况缓存
+
+    /// 读 A 账号车况缓存，失败返回 nil
+    func loadACarState() -> ACarState? {
+        guard let s = d.string(forKey: StoreKey.aCarStateCache),
+              let data = s.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(ACarState.self, from: data)
+    }
+
+    /// 写 A 账号车况缓存
+    func saveACarState(_ st: ACarState) {
+        if let data = try? JSONEncoder().encode(st),
+           let s = String(data: data, encoding: .utf8) {
+            d.set(s, forKey: StoreKey.aCarStateCache)
+        }
+    }
+
+    /// 清空 A 账号车况缓存（退出登录时调）
+    func clearACarState() {
+        d.removeObject(forKey: StoreKey.aCarStateCache)
+    }
+}
+
+/// 2.12：A 账号（五菱控车）车况快照。冷启动时读回，顶部「已锁车 / 车机在线 / 熄火」
+/// 直接显示上次状态，不再从「未锁车 / 未连接 / —」闪变到真实值。
+struct ACarState: Codable {
+    /// 云端车况读数（坐标 / 电压 / 温度 / 车速 / 车机在线状态等）
+    var car: CarAPI.Car?
+    /// 车锁状态：true = 已锁车
+    var armed: Bool
+    /// 是否已拿到可靠锁态（false 时界面走云端锁态兜底 / 显示未知）
+    var armedKnown: Bool
+    /// 车辆状态文字：行驶中 / 已启动 / ACC 通电 / 熄火
+    var vehStateText: String
+    /// 车辆状态是否已确定（false 时显示「—」）
+    var vehStateShown: Bool
+    /// 2.12：车辆所在地名（高德逆地理），冷启动直接显示，不用重新联网查
+    var placeText: String
+    /// 缓存写入时刻（秒级时间戳）
+    var cachedAt: Int64
 }
 
 
@@ -3820,7 +3866,8 @@ final class CarAPI {
         return Int64(t) ?? def
     }
 
-    struct Car {
+    /// 2.12：声明 Codable，车况快照可以序列化缓存到本地（冷启动直接显示上次状态）
+    struct Car: Codable {
         var vst = ""
         var lat = ""
         var lng = ""
@@ -5062,7 +5109,7 @@ final class LLBStore: ObservableObject {
                 lastFetch = Date(timeIntervalSince1970: TimeInterval(Store.shared.llbCacheAt))
                 // 让用户知道当前是缓存：底部提示「上次数据 · 已缓存」，静默刷新成功后会被「✓ 已更新」覆盖
                 let t = LLBStore.shortClock(c.collectTime)
-                note = "上次数据 · 已缓存（采集 " + t + "）"
+                note = "上次数据 · 已缓存（更新 " + t + "）"
             }
             reserve = Store.shared.loadLLBReserve()
         }
@@ -5416,9 +5463,9 @@ final class LLBStore: ObservableObject {
         if note == "✓ 已更新" {
             let t = LLBStore.shortClock(st.collectTime)
             if !prevCollect.isEmpty && prevCollect == st.collectTime {
-                finalNote = "✓ 已是最新（车机采集 " + t + "，约 10 秒一帧）"
+                finalNote = "✓ 已是最新（车机更新 " + t + "，约 10 秒一帧）"
             } else {
-                finalNote = "✓ 已更新（采集 " + t + "）"
+                finalNote = "✓ 已更新（更新 " + t + "）"
             }
         }
         self.note = finalNote
@@ -6675,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2111a"
+    static let buildTag = "b2131a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -7078,6 +7125,20 @@ final class AutoEngine: NSObject, ObservableObject {
         } else if signedIn {
             whyText = "自动模式已关闭"
         }
+
+        // 2.12：冷启动先读上次 A 账号车况缓存，顶部直接显示「已锁车 / 车机在线 / 熄火」，
+        // 不再从「未锁车 / 未连接 / —」闪变到真实值。之后蓝牙 / 云端重连会静默覆盖。
+        if signedIn, let st = store.loadACarState() {
+            car = st.car
+            armed = st.armed
+            armedKnown = st.armedKnown
+            vehStateText = st.vehStateText
+            vehStateShown = st.vehStateShown
+            placeText = st.placeText
+            if st.car != nil {
+                log("冷启动恢复上次车况（已锁/未锁 · 车机在线状态）")
+            }
+        }
     }
 
     /// 138****8888：够认出是谁，又不会在别人面前裸奔
@@ -7303,6 +7364,8 @@ final class AutoEngine: NSObject, ObservableObject {
         whyText = ""
         lastResult = ""
         car = nil
+        // 2.12：退出登录时清空 A 账号车况缓存，换账号不留旧车锁态
+        Store.shared.clearACarState()
         lockedForThisVisit = false
         readyAutoLocked = false
         lockSuppressLogged = false
@@ -9571,6 +9634,21 @@ final class AutoEngine: NSObject, ObservableObject {
             // 网络状态是权威的，可直接用来核实蓝牙回执
             checkVerify(now: CarAPI.nowMs())
         }
+        // 2.12：车况落地后写一份缓存，下次冷启动直接显示上次状态
+        cacheACarState()
+    }
+
+    /// 2.12：把当前 A 账号车况写进本地缓存。`applyCar` 每拿到一条状态就写一次，
+    /// 冷启动 `init` 里读回，顶部不再「未锁车 → 已锁车」闪变。
+    private func cacheACarState() {
+        let st = ACarState(car: car,
+                           armed: armed,
+                           armedKnown: armedKnown,
+                           vehStateText: vehStateText,
+                           vehStateShown: vehStateShown,
+                           placeText: placeText,
+                           cachedAt: CarAPI.nowMs() / 1000)
+        Store.shared.saveACarState(st)
     }
 
     /// 1.63：蓝牙断开时，用云端状态里的门位兜底显示。
@@ -10522,6 +10600,8 @@ extension AutoEngine: BleCentralDelegate {
     func bleArmed(_ b: BleCentral, _ a: Bool) {
         applyArmed(a)
         checkVerify(now: CarAPI.nowMs())
+        // 2.12：蓝牙状态帧更新锁态也写缓存，冷启动恢复时不丢蓝牙路径的锁态
+        cacheACarState()
         // 状态帧 3 秒一帧，这就是 iOS 版天然的心跳：车机在推帧说明就在旁边，
         // 顺手判一次「该不该开锁」。人车分离时没有帧，也就完全不跑 —— 无需定时器。
         if running {
@@ -13578,7 +13658,7 @@ struct VehicleInfoCard: View {
     private var trailingText: String {
         if !llb.configured { return "未连接" }
         if let st = llb.status, !st.collectTime.isEmpty {
-            return "采集 " + VehicleInfoCard.shortTime(st.collectTime)
+            return "更新 " + VehicleInfoCard.shortTime(st.collectTime)
         }
         return llb.loading ? "读取中" : "点击读取"
     }
@@ -13807,7 +13887,7 @@ struct VehicleInfoPage: View {
             parts.append(st.unifiedPowerText(blePowered: blePowered))
         }
         if llb.estSpeedKph > 0 { parts.append("车速约 \(llb.estSpeedKph) km/h") }
-        if !st.collectTime.isEmpty { parts.append("采集 \(st.collectTime)") }
+        if !st.collectTime.isEmpty { parts.append("更新 \(st.collectTime)") }
         return parts.joined(separator: " · ")
     }
 
