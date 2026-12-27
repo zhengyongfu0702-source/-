@@ -2623,13 +2623,37 @@ final class Store {
         set { put(StoreKey.llbDiaryDay, newValue) }
     }
 
-    var llbEcoDay: String { get { return str(StoreKey.llbEcoDay) }; set { put(StoreKey.llbEcoDay, newValue) } }
-    var llbEcoKm: String { get { return str(StoreKey.llbEcoKm) }; set { put(StoreKey.llbEcoKm, newValue) } }
-    var llbEcoKwh: String { get { return str(StoreKey.llbEcoKwh) }; set { put(StoreKey.llbEcoKwh, newValue) } }
-    var llbEcoLastMile: String { get { return str(StoreKey.llbEcoLastMile) }; set { put(StoreKey.llbEcoLastMile, newValue) } }
-    var llbEcoLastKwh: String { get { return str(StoreKey.llbEcoLastKwh) }; set { put(StoreKey.llbEcoLastKwh, newValue) } }
-    var llbLastCharging: String { get { return str(StoreKey.llbLastCharging) }; set { put(StoreKey.llbLastCharging, newValue) } }
-    var llbChargeMilestone: Int { get { return num(StoreKey.llbChargeMilestone, 0) }; set { putNum(StoreKey.llbChargeMilestone, newValue) } }
+    /// 1.93：今日能耗统计（日期 / 里程 km / 用电 kWh / 上次里程 / 上次 kWh）
+    var llbEcoDay: String {
+        get { return str(StoreKey.llbEcoDay) }
+        set { put(StoreKey.llbEcoDay, newValue) }
+    }
+    var llbEcoKm: String {
+        get { return str(StoreKey.llbEcoKm) }
+        set { put(StoreKey.llbEcoKm, newValue) }
+    }
+    var llbEcoKwh: String {
+        get { return str(StoreKey.llbEcoKwh) }
+        set { put(StoreKey.llbEcoKwh, newValue) }
+    }
+    var llbEcoLastMile: String {
+        get { return str(StoreKey.llbEcoLastMile) }
+        set { put(StoreKey.llbEcoLastMile, newValue) }
+    }
+    var llbEcoLastKwh: String {
+        get { return str(StoreKey.llbEcoLastKwh) }
+        set { put(StoreKey.llbEcoLastKwh, newValue) }
+    }
+    /// 1.93：上次看到的充电状态（"1" 充电中 / "0" 未充电 / "" 未知）
+    var llbLastCharging: String {
+        get { return str(StoreKey.llbLastCharging) }
+        set { put(StoreKey.llbLastCharging, newValue) }
+    }
+    /// 1.93：本次充电已提醒过的电量里程碑（0 / 80 / 91 / 100）
+    var llbChargeMilestone: Int {
+        get { return num(StoreKey.llbChargeMilestone, 0) }
+        set { putNum(StoreKey.llbChargeMilestone, newValue) }
+    }
 
     // MARK: - 1.96 菱菱邦多账号槽
 
@@ -6598,7 +6622,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b1162a"
+    static let buildTag = "b1163a"
 
     let ble = BleCentral()
     let api = CarAPI()
