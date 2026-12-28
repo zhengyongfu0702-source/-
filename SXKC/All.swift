@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2220a"
+    static let buildTag = "b2230a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -11599,8 +11599,12 @@ struct MainView: View {
     /// 1.71：启动 / 行驶中车机清掉设防位不代表没锁（行车自动落锁）→ 已锁车
     /// 1.72：行驶中被手动解锁过（driveUnlocked）→ 如实显示未锁车
     /// 1.93：A 一直拿不到状态（armedKnown=false）时，用 B 云端锁态兜底，并标「云端锁态」
+    /// 2.23：状态大字扩成四种 —— 行驶中 / 已启动 / 未锁车 / 已锁车。
+    ///   优先级：行驶中 > 已启动（READY 上电、含 ACC 通电、静止）> 锁态。
+    ///   车一旦启动/行驶，大字只显示启停/行驶，锁态退到次要位置（heroNote 下方不再挤）。
     private var armedText: String {
-        if e.driveRunning { return e.driveUnlocked ? "未锁车" : "已锁车" }
+        if e.drivingNow { return "行驶中" }
+        if e.driveRunning { return "已启动" }
         if !e.armedKnown {
             if let cl = cloudLock { return cl ? "已锁车" : "未锁车" }
             return "状态未知"
@@ -11609,7 +11613,8 @@ struct MainView: View {
     }
 
     private var armedColor: Color {
-        if e.driveRunning { return e.driveUnlocked ? UI.warn : UI.ok }
+        if e.drivingNow { return UI.ok }
+        if e.driveRunning { return UI.ok }
         if !e.armedKnown {
             if let cl = cloudLock { return cl ? UI.ok : UI.warn }
             return UI.dim
@@ -11744,10 +11749,27 @@ struct MainView: View {
     /// 2.19：已启动/上电时，显示 B 账号「电机温度 + 电池温度」。
     /// 2.20：删掉原来的电压 / 温度 / 车速三项读数，只保留两档：
     ///   未启动（熄火）→ 剩余电量 + 续航里程；启动/上电 → 电池温度 + 电机温度。
-    /// 云端还没数据时什么都不占位，保持原来的留白。
+    /// 2.23：配合状态大字四态 —— 行驶中 → 时速；已启动（静止）→ 电池/电机温度；
+    ///   熄火 → 电量 + 续航。云端还没数据时什么都不占位，保持原来的留白。
     @ViewBuilder
     private var heroReadout: some View {
-        if isPowered && (!motorTempText.isEmpty || !batteryTempText.isEmpty) {
+        if e.drivingNow {
+            // 行驶中：大字右侧显示时速
+            if liveSpeed > 0 {
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text(String(liveSpeed))
+                        .font(.system(size: 30, weight: .bold))
+                        .tracking(-0.6)
+                        .foregroundColor(UI.text)
+                    Text("km/h")
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(UI.dim)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .accessibilityLabel("车速 \(liveSpeed) km/h")
+            }
+        } else if isPowered && (!motorTempText.isEmpty || !batteryTempText.isEmpty) {
             HStack(alignment: .top, spacing: 14) {
                 if !batteryTempText.isEmpty { heroStat(batteryTempText, "℃", "电池温度") }
                 if !motorTempText.isEmpty { heroStat(motorTempText, "℃", "电机温度") }
@@ -11760,18 +11782,21 @@ struct MainView: View {
         }
     }
 
+    /// 2.23：读数数值放大到与状态大字同级（30pt 加粗），标签同步放大到 13pt 并居中，
+    /// 解决「数值放大后小标签比例失调、看着怪」的问题。
     private func heroStat(_ value: String, _ unit: String, _ label: String) -> some View {
-        VStack(alignment: .trailing, spacing: 2) {
+        VStack(alignment: .center, spacing: 4) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(value)
-                    .font(.system(size: 19, weight: .semibold))
+                    .font(.system(size: 30, weight: .bold))
+                    .tracking(-0.6)
                     .foregroundColor(UI.text)
                 Text(unit)
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 14, weight: .medium))
                     .foregroundColor(UI.dim)
             }
             Text(label)
-                .font(.system(size: 10))
+                .font(.system(size: 13))
                 .foregroundColor(UI.dim)
         }
     }
