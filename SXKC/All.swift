@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2150a"
+    static let buildTag = "b2200a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -6966,6 +6966,14 @@ final class AutoEngine: NSObject, ObservableObject {
     private var connectCoolUntil: Int64 = 0
     /// 冷却结束后补一次重连的令牌（重复排程时旧的回调作废）
     private var connectCoolToken = 0
+
+    // MARK: 低频兜底扫描（2.17）
+    // 背景：车机（加装一键启动）一直持续广播 BLE，但 iOS 的 bluetooth-central
+    // 后台机制在「长时间没有匹配外设出现」后会逐步降频，可能几分钟甚至更久才扫一次。
+    // 用户场景「熄火走人 1~2 小时再回来、期间没开软件」里，光靠系统级 willRestoreState
+    // 可能等很久才连上。这里加一个每 10 分钟的轻量兜底：没连上且不在冷却期就 ensureConnected()
+    // 补扫一次，扫到车机自动连上并解锁。频率极低，不触系统资源回收（不闪退）、几乎不耗电。
+    private var backgroundScanTimer: Timer?
 
     // MARK: 状态变化提醒（1.64）
 
@@ -7279,6 +7287,9 @@ final class AutoEngine: NSObject, ObservableObject {
         // （15 秒一拍、单次 0.03 秒），但两者不冲突：长连接只管读数，
         // 自动刷新负责那些「到点了该做判断」的周期性动作。
         startLiveLink()
+        // 2.17：低频兜底扫描。车机一直广播，这个兜底保证人长时间离开后
+        // 回来也能在最多 10 分钟内自动连上并解锁。
+        startBackgroundScan()
     }
 
     func stop() {
@@ -7313,6 +7324,7 @@ final class AutoEngine: NSObject, ObservableObject {
         loc.stop()
         stopAutoRefresh()
         stopLiveLink()
+        stopBackgroundScan()
         geoActive = false
         distText = ""
         log("■ 自动模式关闭")
@@ -10058,6 +10070,35 @@ final class AutoEngine: NSObject, ObservableObject {
         autoRefreshTimer = nil
     }
 
+    /// 2.17：低频兜底扫描。自动模式开着时每 10 分钟轻量补扫一次车机。
+    /// 只在「没连上且不在连接冷却期」时才真发请求，避免和冷却退避打架。
+    /// 车机一直广播，这个兜底能保证人回来后最多 10 分钟内一定连上。
+    private func startBackgroundScan() {
+        guard backgroundScanTimer == nil else { return }
+        let t = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+            self?.backgroundScanTick()
+        }
+        t.tolerance = 30
+        backgroundScanTimer = t
+        log("· 兜底扫描已开启（每 10 分钟轻量补扫一次车机）")
+    }
+
+    private func stopBackgroundScan() {
+        backgroundScanTimer?.invalidate()
+        backgroundScanTimer = nil
+    }
+
+    private func backgroundScanTick() {
+        guard running else { return }
+        // 已经连上 / 正在连，不用补
+        if ble.isConnected || ble.busy { return }
+        // 连接冷却期内不抢跑，交给冷却结束后的 scheduleConnectAfterCool 兜底
+        let now = CarAPI.nowMs()
+        if now < connectCoolUntil { return }
+        log("· 兜底扫描：补一次车机连接请求")
+        ble.ensureConnected()
+    }
+
     /// 界面上的开关。
     func setAutoRefresh(_ on: Bool) {
         store.autoRefresh = on
@@ -10683,12 +10724,13 @@ extension AutoEngine: BleCentralDelegate {
     }
 
     /// 1.68：10 秒连接超时。连续超时按 30 / 60 / 120 / 240 秒冷却，避免人在远处反复空等。
-    /// 2.14：车不在附近时，连续超时 3 次（约 3 分钟都连不上）就自动关闭自动模式，
-    /// 不再后台无限重连。否则人车分离时 App 在后台反复做连接、被系统判为占资源直接回收，
-    /// 表现成「打开就退出」。手动点开锁 / 锁车不受影响。
-    /// 2.15：休眠前先看「最后已知电源状态」。车还上电（已启动/行驶中/ACC 通电）说明
-    /// 只是人暂时走开、车就在附近 —— 这时**绝不关自动模式**，只进长冷却，回来一连上就自动解锁；
-    /// 只有确认车已熄火（下电）才允许休眠，避免「下车办事几分钟、回来没法自动解锁」。
+    /// 2.16：连续超时只拉长冷却，**绝不自动关闭自动模式**。
+    ///
+    /// 2.14 曾在这里「连续超时 3 次就 stop() 关自动模式」，本意是避免车不在附近时
+    /// 后台无限重连被系统回收（闪退）。但 stop() 会持久化 autoOn=false，导致
+    /// 用户回到车边后自动模式已经没了 —— 不自动连蓝牙、不自动开锁、上车不显示时速。
+    /// 正确的做法是：后台重连频率降下来（最长冷却到 10 分钟），但 running/autoOn 保持不动，
+    /// 人走回车边、蓝牙一连上，自动模式立刻恢复。手动点开锁/锁车始终不受影响。
     func bleConnectTimedOut(_ b: BleCentral) {
         let now = CarAPI.nowMs()
         connectTimeoutStreak += 1
@@ -10701,27 +10743,11 @@ extension AutoEngine: BleCentralDelegate {
         }
         connectCoolUntil = now + cool
         log("· 连续第 \(connectTimeoutStreak) 次连接超时 → 自动重连冷却 \(cool / 1000) 秒（手动操作不受限）")
-        // 只在非手动操作（!ble.busy）时判，手动点开锁/锁车不会被打断。
-        guard running && !ble.busy && connectTimeoutStreak >= 3 else { return }
-        // 2.15：车还上电 → 只是人走开，不关机，让后台继续保持可重连。
-        if lastKnownPowered {
-            log("· 连续 \(connectTimeoutStreak) 次超时，但车仍处于「\(vehStateText)」上电状态 → 判定人暂时走开，保持自动模式，仅长冷却")
-            // 上电状态把冷却拉到最长一档，避免后台反复空连；但自动模式开关不动。
+        // 2.16：连续超时只把冷却拉到最长一档，绝不关自动模式。这样既避免后台高频重连
+        // 导致的闪退，又保住「回到车边蓝牙一连上就自动开锁 / 主动连蓝牙 / 显示时速」。
+        if running && !ble.busy && connectTimeoutStreak >= 3 {
             connectCoolUntil = now + 600_000
-            return
-        }
-        // 车已熄火（下电）→ 才允许休眠，停止后台无限重连。
-        log("· 车机长时间连不上且已下电（连续 \(connectTimeoutStreak) 次超时）→ 自动模式休眠，回到车边再手动开启")
-        stop()
-    }
-
-    /// 2.15：最后一次已知的电源状态是不是「上电」。上电 = 已启动 / 行驶中 / ACC 通电，
-    /// 熄火（下电）或从未拿到过状态（vehStateText == "—"）都不算。
-    private var lastKnownPowered: Bool {
-        guard vehStateShown else { return false }
-        switch vehStateText {
-        case "已启动", "行驶中", "ACC 通电": return true
-        default: return false
+            log("· 连续 \(connectTimeoutStreak) 次超时 → 自动重连进入长冷却（10 分钟试一次），自动模式保持开启")
         }
     }
 
@@ -11624,20 +11650,45 @@ struct MainView: View {
         return llb.estSpeedKph
     }
 
-    /// 电压：车机给的是「伏 × 10」（实测 136 → 13.6 V）；已是小数就原样；
-    /// 30~100 是量纲不明，不硬猜（同 Android 1.14 的口径）。
-    private var voltValue: String {
-        guard let raw = e.car?.volt.trimmingCharacters(in: .whitespaces),
-              let v = Double(raw), v > 0 else { return "" }
-        if v >= 30 && v < 300 { return String(format: "%.1f", v / 10) }
-        if v >= 300 { return "" }
-        return String(format: "%.1f", v)
+    /// 2.18：未启动时主页读数改用 B 账号（菱菱邦）的剩余电量 + 续航里程，
+    /// 替换掉原来 A 账号的小电瓶电压 / 温度（电车真正关心的是电量和续航）。
+    /// 电量 `batterySoc` 已是百分比数字（如 68），续航 `leftMileage` 是公里数。
+    private var socText: String {
+        let s = llb.status?.soc.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if s.isEmpty { return "" }
+        guard let v = Double(s) else { return s }
+        return v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v)
     }
 
-    private var tempValue: String {
-        guard let raw = e.car?.temp.trimmingCharacters(in: .whitespaces),
-              let t = Double(raw), t > -60, t < 100 else { return "" }
-        return t == t.rounded() ? String(format: "%.0f", t) : String(format: "%.1f", t)
+    private var rangeText: String {
+        let s = llb.status?.range.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if s.isEmpty { return "" }
+        guard let v = Double(s) else { return s }
+        return v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v)
+    }
+
+    /// A 账号是否处于「上电 / 启动 / 行驶」状态（未启动才显示电量续航）。
+    private var isPowered: Bool {
+        switch e.vehStateText {
+        case "已启动", "行驶中", "ACC 通电": return true
+        default: return false
+        }
+    }
+
+    /// 2.19：启动/行驶（原地）时主页读数改用 B 账号的电机温度 + 电池温度。
+    /// 接口字段 `tmActTemp`（电机）/ `batAvgTemp`（电池），单位 ℃。
+    private var motorTempText: String {
+        let s = llb.status?.motorTemp.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if s.isEmpty { return "" }
+        guard let v = Double(s) else { return s }
+        return v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v)
+    }
+
+    private var batteryTempText: String {
+        let s = llb.status?.batteryTemp.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if s.isEmpty { return "" }
+        guard let v = Double(s) else { return s }
+        return v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v)
     }
 
     /// 行驶方向八方位文字；平台没给（-1）就是 nil。停车时方向无意义，只在行驶时显示。
@@ -11682,27 +11733,22 @@ struct MainView: View {
     }
 
     /// 状态大字右侧的读数（1.64）：行驶时显示车速；停车时显示电压 / 温度。
-    /// 1.73：行驶车速放大到与「已锁车」同级（38pt），一眼就能看到；停车时电压/温度保持小号。
+    /// 2.18：未启动时改成显示 B 账号「剩余电量 + 续航里程」（替换原电压/温度）。
+    /// 2.19：已启动/上电时，显示 B 账号「电机温度 + 电池温度」。
+    /// 2.20：删掉原来的电压 / 温度 / 车速三项读数，只保留两档：
+    ///   未启动（熄火）→ 剩余电量 + 续航里程；启动/上电 → 电池温度 + 电机温度。
     /// 云端还没数据时什么都不占位，保持原来的留白。
     @ViewBuilder
     private var heroReadout: some View {
-        if liveSpeed > 0 {
-            HStack(alignment: .firstTextBaseline, spacing: 3) {
-                Text(String(liveSpeed))
-                    .font(.system(size: 30, weight: .bold))
-                    .tracking(-0.6)
-                    .foregroundColor(UI.text)
-                Text("km/h")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(UI.dim)
-            }
-            .lineLimit(1)
-            .minimumScaleFactor(0.7)
-            .accessibilityLabel("车速 \(liveSpeed) km/h")
-        } else if !voltValue.isEmpty || !tempValue.isEmpty {
+        if isPowered && (!motorTempText.isEmpty || !batteryTempText.isEmpty) {
             HStack(alignment: .top, spacing: 14) {
-                if !voltValue.isEmpty { heroStat(voltValue, "V", "电压") }
-                if !tempValue.isEmpty { heroStat(tempValue, "°C", "温度") }
+                if !batteryTempText.isEmpty { heroStat(batteryTempText, "℃", "电池温度") }
+                if !motorTempText.isEmpty { heroStat(motorTempText, "℃", "电机温度") }
+            }
+        } else if !isPowered && (!socText.isEmpty || !rangeText.isEmpty) {
+            HStack(alignment: .top, spacing: 14) {
+                if !socText.isEmpty { heroStat(socText, "%", "剩余电量") }
+                if !rangeText.isEmpty { heroStat(rangeText, "km", "续航里程") }
             }
         }
     }
