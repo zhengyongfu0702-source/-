@@ -12275,9 +12275,11 @@ struct MainView: View {
                            isFirst: true)
                 metricDivider
                 // 2.30：第二格 = 充电状态（快充/慢充 · 剩余时间），副标签动态互补。
+                // 2.31：点这格弹「充电详情」。
                 metricCell(value: chargeStateText,
                            label: chargeStateLabel,
-                           dot: chargeStateDot)
+                           dot: chargeStateDot,
+                           onTap: { llb.showChargeSheet = true })
             }
             Rectangle().fill(UI.line).frame(height: 1)
         }
@@ -12293,7 +12295,7 @@ struct MainView: View {
             .padding(.leading, 14)
     }
 
-    private func metricCell(value: String, label: String, dot: Color?, isFirst: Bool = false) -> some View {
+    private func metricCell(value: String, label: String, dot: Color?, isFirst: Bool = false, onTap: (() -> Void)? = nil) -> some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(value)
                 .font(.system(size: 13, weight: .semibold))
@@ -12316,6 +12318,10 @@ struct MainView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.leading, isFirst ? 0 : 16)
         .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onTap?()
+        }
     }
 
     // MARK: 主操作
@@ -13722,31 +13728,30 @@ struct LLBStatCell: View {
     var body: some View {
         if item.kind == 2 {
             // 2.31：充电格点击在「功率 ⇄ 电流」间切换；未充电只显示居中「—」。
-            VStack(alignment: .leading, spacing: 3) {
+            // 外层 VehicleInfoCard 整卡有 onTapGesture 跳详情页，这里用
+            // highPriorityGesture 抢在跳转之前吞掉点击，点格子只切换、不跳页。
+            VStack(spacing: 3) {
                 Text(item.label)
                     .font(.system(size: 11))
                     .foregroundColor(UI.dim)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if st.isCharging {
-                    Button {
-                        showCurrent.toggle()
-                    } label: {
-                        HStack(spacing: 0) {
-                            Text(showCurrent ? "电流 " : "功率 ")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundColor(UI.dim)
-                            Text(showCurrent ? currentVal : powerVal)
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundColor(UI.text)
-                            Text(showCurrent ? " A" : " kW")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundColor(UI.dim)
-                        }
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.7)
+                    HStack(spacing: 0) {
+                        Text(showCurrent ? "电流 " : "功率 ")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(UI.dim)
+                        Text(showCurrent ? currentVal : powerVal)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(UI.text)
+                        Text(showCurrent ? " A" : " kW")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(UI.dim)
                     }
-                    .buttonStyle(.plain)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
                     Text("—")
                         .font(.system(size: 17, weight: .semibold))
@@ -13755,6 +13760,10 @@ struct LLBStatCell: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .highPriorityGesture(TapGesture().onEnded {
+                if st.isCharging { showCurrent.toggle() }
+            })
         } else {
             VStack(alignment: .leading, spacing: 3) {
                 Text(item.label)
