@@ -13753,10 +13753,13 @@ struct LLBStatCell: View {
                     .minimumScaleFactor(0.7)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    Text("—")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundColor(UI.dim)
-                        .frame(maxWidth: .infinity, alignment: .center)
+                    HStack {
+                        Spacer(minLength: 0)
+                        Text("—")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundColor(UI.dim)
+                        Spacer(minLength: 0)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
