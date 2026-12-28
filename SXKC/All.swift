@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2200a"
+    static let buildTag = "b2220a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -11010,18 +11010,23 @@ struct LockGlyph: View {
 
     var body: some View {
         ZStack {
-            LockShape(open: open)
+            PadlockGlyph(open: open)
                 .stroke(style: StrokeStyle(lineWidth: weight * size / 24.0,
                                            lineCap: .round, lineJoin: .round))
-            LockKeyhole()
-                .fill()
+            if !open {
+                PadlockKeyhole()
+                    .fill()
+            }
         }
         .frame(width: size, height: size)
     }
 }
 
-/// 锁体 + 锁梁（只描边）。
-struct LockShape: Shape {
+/// 2.21：开锁/锁车主按钮图标重绘（方案 A）。
+/// - 开锁：锁梁两端都离体，只剩一条悬空弧线，锁体上无锁孔 → 明显「开」；
+/// - 锁车：锁梁两端插入锁体（闭合），锁体中央有实心锁孔 → 明显「锁」。
+/// 两者靠「锁梁是否闭合 + 有无锁孔」区分，比旧版「锁梁只翘起一端」差别大得多。
+struct PadlockGlyph: Shape {
     var open: Bool
 
     func path(in rect: CGRect) -> Path {
@@ -11032,36 +11037,38 @@ struct LockShape: Shape {
             return CGPoint(x: ox + x * s, y: oy + y * s)
         }
         var p = Path()
-        // 锁体
-        let body = CGRect(x: ox + 5.0 * s, y: oy + 10.4 * s, width: 14.0 * s, height: 9.8 * s)
+        // 锁体（圆角矩形）
+        let body = CGRect(x: ox + 4.5 * s, y: oy + 11.0 * s, width: 15.0 * s, height: 9.5 * s)
         p.addRoundedRect(in: body, cornerSize: CGSize(width: 3.2 * s, height: 3.2 * s))
         // 锁梁
         if open {
-            p.move(to: pt(8.4, 10.4))
-            p.addLine(to: pt(8.4, 7.8))
-            p.addArc(center: pt(12.0, 7.8), radius: 3.6 * s,
+            // 开锁：锁梁两端都悬空、离体（左端从锁体上方起，右端不到锁体就断）
+            p.move(to: pt(8.2, 11.0))
+            p.addLine(to: pt(8.2, 6.6))
+            p.addArc(center: pt(12.0, 6.6), radius: 3.8 * s,
                      startAngle: .degrees(180), endAngle: .degrees(360), clockwise: false)
-            p.addLine(to: pt(15.6, 8.7))
+            p.addLine(to: pt(15.8, 8.4))
         } else {
-            p.move(to: pt(8.4, 10.6))
-            p.addLine(to: pt(8.4, 7.8))
-            p.addArc(center: pt(12.0, 7.8), radius: 3.6 * s,
+            // 锁车：锁梁两端都插入锁体（闭合）
+            p.move(to: pt(8.2, 11.0))
+            p.addLine(to: pt(8.2, 6.6))
+            p.addArc(center: pt(12.0, 6.6), radius: 3.8 * s,
                      startAngle: .degrees(180), endAngle: .degrees(0), clockwise: false)
-            p.addLine(to: pt(15.6, 10.6))
+            p.addLine(to: pt(15.8, 11.0))
         }
         return p
     }
 }
 
-/// 锁孔：锁体中央的小圆点（实心）。
-struct LockKeyhole: Shape {
+/// 锁孔：锁体中央的实心圆点，只在锁车（闭合）时显示，进一步强化「已锁」语义。
+struct PadlockKeyhole: Shape {
     func path(in rect: CGRect) -> Path {
         let s = min(rect.width, rect.height) / 24.0
         let ox = rect.midX - 12.0 * s
         let oy = rect.midY - 12.0 * s
         let cx = ox + 12.0 * s
-        let cy = oy + 15.3 * s
-        let r = 1.15 * s
+        let cy = oy + 15.6 * s
+        let r = 1.3 * s
         return Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
     }
 }
@@ -12197,16 +12204,14 @@ struct MainView: View {
                 engineStart = false
                 showEngine = true
             }
-            miniButton(title: "网络开锁",
-                       icon: "lock.open",
-                       enabled: canNet) {
-                e.netOnly(unlock: true)
-            }
-            miniButton(title: "网络锁车",
-                       icon: "lock",
-                       enabled: canNet) {
-                e.netOnly(unlock: false)
-            }
+            // 2.22：把「网络开锁/网络锁车」两个小按钮替换成「自动靠近开锁」开关，
+            // 与设置页「自动靠近开锁 / 离开落锁」是同一个开关（主页快捷入口，双向联动）。
+            miniToggle(title: "自动开锁",
+                       icon: e.running ? "bolt.circle.fill" : "bolt.circle",
+                       isOn: Binding(get: { e.running },
+                                     set: { on in if on { e.start() } else { e.stop() } }))
+            miniStatus(title: e.running ? "已开启" : "已关闭",
+                       on: e.running)
         }
         .padding(.horizontal, 10)
         .padding(.top, 2)
@@ -12247,6 +12252,47 @@ struct MainView: View {
         }
         .buttonStyle(PlainButtonStyle())
         .disabled(!enabled)
+    }
+
+    // 2.22：迷你开关（用于「自动靠近开锁」）。样式与 miniButton 一致，但带 on/off 状态，
+    // 点击切换 e.start()/e.stop()。和设置页同一个开关，双向联动。
+    private func miniToggle(title: String, icon: String, isOn: Binding<Bool>) -> some View {
+        Button(action: {
+            Haptic.tap()
+            isOn.wrappedValue.toggle()
+        }) {
+            VStack(spacing: 7) {
+                Image(systemName: icon)
+                    .font(.system(size: 22, weight: .regular))
+                    .frame(height: 24)
+                    .foregroundColor(isOn.wrappedValue ? UI.accent : UI.text.opacity(0.22))
+                Text(title)
+                    .font(.system(size: 12.5))
+                    .tracking(0.2)
+                    .foregroundColor(isOn.wrappedValue ? UI.text.opacity(0.9) : UI.dim.opacity(0.35))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+    }
+
+    // 2.22：迷你状态文字（紧跟自动开锁开关，显示「已开启/已关闭」）。
+    private func miniStatus(title: String, on: Bool) -> some View {
+        VStack(spacing: 7) {
+            Circle()
+                .fill(on ? UI.ok : UI.dim.opacity(0.3))
+                .frame(width: 9, height: 9)
+                .frame(height: 24)
+            Text(title)
+                .font(.system(size: 12.5))
+                .tracking(0.2)
+                .foregroundColor(on ? UI.ok : UI.dim.opacity(0.35))
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 12)
+        .contentShape(Rectangle())
     }
 
     // MARK: 1.84 车辆信息（菱菱邦 / 52Car 渠道）
