@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2240a"
+    static let buildTag = "b2300a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -7975,6 +7975,10 @@ final class AutoEngine: NSObject, ObservableObject {
                     self.engineBusy = ""
                     self.log("✓ \(start ? "启动" : "熄火")成功（vst=" + c.vst + "）")
                     self.noteEngineResult(start ? "✓ 启动成功 · 车辆已启动" : "✓ 熄火成功 · 车辆已下电")
+                    // 2.25：启动/熄火成功后立即触发一次判定，让自动开锁/锁车逻辑
+                    // 马上响应新的车辆状态（启动后禁止自动锁、熄火后恢复正常判定），
+                    // 不用等下一次蓝牙帧/定时器。
+                    self.evaluate("\(start ? "启动" : "熄火")成功")
                     return
                 }
             }
@@ -8369,7 +8373,14 @@ final class AutoEngine: NSObject, ObservableObject {
         }
         busy38Seq += 1
         guard !acting else {
-            log("⚠︎ 上一条指令还在执行")
+            // 2.25：自动路径（连上即开 / 靠近判定 / 断连补锁）撞上正在执行的指令是
+            // 正常互斥，不是错误 —— 另一条路径已经在下发同一条了。只记一条平和日志，
+            // 别用「⚠︎」吓用户。手动点按钮才会真的想提醒「上一条没完」。
+            if manual {
+                log("⚠︎ 上一条指令还在执行")
+            } else {
+                log("· 已有指令在执行，跳过本次自动\(unlock ? "开锁" : "锁车")")
+            }
             return
         }
         pendingManual = manual
@@ -10070,9 +10081,14 @@ final class AutoEngine: NSObject, ObservableObject {
         autoRefreshTimer = nil
     }
 
-    /// 2.17：低频兜底扫描。自动模式开着时每 10 分钟轻量补扫一次车机。
+    /// 2.17：低频兜底扫描（前台兜底）。自动模式开着时每 10 分钟轻量补扫一次车机。
     /// 只在「没连上且不在连接冷却期」时才真发请求，避免和冷却退避打架。
     /// 车机一直广播，这个兜底能保证人回来后最多 10 分钟内一定连上。
+    ///
+    /// ⚠ 注意：这是 `Timer`，iOS 进后台必被挂起（见 `onBackground`）。所以它只在前台/
+    /// 半后台（系统短暂唤醒）生效；后台真正的自动重连靠 `ble.ensureConnected()` 交给
+    /// CoreBluetooth 的 pending 连接，不靠这里。命名里的「后台」指「人不在车边/不操作」，
+    /// 不是「App 在后台」。
     private func startBackgroundScan() {
         guard backgroundScanTimer == nil else { return }
         let t = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
@@ -10249,6 +10265,9 @@ final class AutoEngine: NSObject, ObservableObject {
         }
         refreshStats()
         startAutoRefresh()
+        // 2.25：回前台重启兜底扫描（进后台时已停掉）。它是前台兜底——
+        // 车机一直广播、但 pending 连接因故没挂上时，每 10 分钟轻量补扫一次。
+        if running { startBackgroundScan() }
         if running {
             // 1.47：推送的 socket 进后台必被系统掐掉，回前台得重新订阅。
             // 已经活着就不动，避免每次切前后台都重连一次。
@@ -10276,6 +10295,10 @@ final class AutoEngine: NSObject, ObservableObject {
         isBackground = true
         // Timer 进后台必被系统挂起，留着只会让人以为还在刷新
         stopAutoRefresh()
+        // 2.25：兜底扫描同样是 Timer，进后台必然被挂起，一起停掉。
+        // 后台真正的重连不靠 Timer，靠下面 ensureConnected 交给 CoreBluetooth 的
+        // pending 连接（进后台/断开时都提交了，系统会在车机重新广播时替我们连上）。
+        stopBackgroundScan()
 
         // 1.47：推送长连接在 App 被挂起后不可能存活，主动收掉比留个半死
         // 的 fd 好 —— 回前台由 onForeground 重新订阅。
@@ -10404,7 +10427,17 @@ final class AutoEngine: NSObject, ObservableObject {
         h += " · 通道：\(Logic.modeName(chMode))\n"
         let arm = (armedKnown || driveRunning) ? ((armed || driveLocked) ? "已锁车" : "未锁车") : "未知"
         let door = doorShown ? (doorAlert ? "有车门开着" : "车门全关") : "未知"
-        let veh = vehStateShown ? vehStateText : "未知"
+        // 2.25：诊断口径与界面新四态对齐 —— 已启动→Ready、行驶中→时速，避免排查时对不上。
+        let veh: String
+        if !vehStateShown {
+            veh = "未知"
+        } else if drivingNow {
+            veh = "行驶中（\(liveSpeedKph) km/h）"
+        } else if driveRunning {
+            veh = "Ready"
+        } else {
+            veh = vehStateText
+        }
         h += "车锁：\(arm) · 车门：\(door) · 车况：\(veh)\n"
         if let c = car {
             var f: [String] = []
@@ -11621,7 +11654,7 @@ struct MainView: View {
                 Text(String(liveSpeed))
                     .font(.system(size: 36, weight: .bold))
                     .tracking(-0.6)
-                    .foregroundColor(UI.text)
+                    .foregroundColor(UI.accent)
                 Text("km/h")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundColor(UI.dim)
@@ -11637,8 +11670,19 @@ struct MainView: View {
         }
     }
 
+    /// 2.25：时速是云端快照（非逐秒实时），在 heroNote 下方给一行小字说明，
+    /// 避免用户把几分钟前的快照当实时速度。
+    @ViewBuilder
+    private var speedSnapshotNote: some View {
+        if e.drivingNow {
+            Text("时速为车机上报快照，非实时")
+                .font(.system(size: 10.5))
+                .foregroundColor(UI.dim.opacity(0.7))
+        }
+    }
+
     private var armedColor: Color {
-        if e.drivingNow { return UI.ok }
+        if e.drivingNow { return UI.accent }
         if e.driveRunning { return UI.ok }
         if !e.armedKnown {
             if let cl = cloudLock { return cl ? UI.ok : UI.warn }
@@ -11667,14 +11711,77 @@ struct MainView: View {
         e.log("▶ 打开地图页")
     }
 
-    /// 车辆状态指示点：已启动 / 行驶中 / ACC 通电给绿点，熄火或未知不点。
-    /// （1.76：这台是电车，没有发动机；「已启动」= READY 位）
-    private var vehStateDot: Color? {
-        switch e.vehStateText {
-        case "已启动", "行驶中", "ACC 通电":
-            return UI.ok
-        default:
-            return nil
+    /// 2.28：第一格「蓝牙」—— 只显示连接状态（已连接 / 未连接）。
+    private var bleCellText: String {
+        return e.connected ? "已连接" : "未连接"
+    }
+
+    /// 2.29：第一格副标签「蓝牙 · 信号强度」。例：`蓝牙 · -58dBm`。
+    private var bleSignalLabel: String {
+        let rssi = e.rssi > -120 ? "\(e.rssi)dBm" : "--"
+        return "蓝牙 · \(rssi)"
+    }
+
+    /// 2.30：第二格「充电状态」—— 未插枪只显示「充电状态」四个字占位；
+    ///   插枪后检测快充/慢充，充电中显示「快充 · 时间」/「慢充 · 时间」，
+    ///   不再显示「充电状态」字样。
+    private var chargeStateText: String {
+        guard let st = llb.status else { return "充电状态" }
+        if st.isCharging {
+            let kind = chargeKindText
+            let remain = chargeRemainText
+            if kind.isEmpty { return remain.isEmpty ? "充电中" : remain }
+            if remain.isEmpty { return kind }
+            return "\(kind) · \(remain)"
+        }
+        switch st.plugState {
+        case .some(1): return "已插枪"
+        case .some(0): return "充电状态"
+        default: return "充电状态"
+        }
+    }
+
+    /// 2.29：充电类型。接口没给专门字段，按功率粗分：
+    ///   >450V 或 |电流|≥30A 算快充，否则慢充（同车辆信息页口径）。
+    private var chargeKindText: String {
+        guard let st = llb.status, st.isCharging else { return "" }
+        let v = Double(st.voltage.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let a = Double(st.current.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        if v > 450 || abs(a) >= 30 { return "快充" }
+        return "慢充"
+    }
+
+    /// 2.29：充电剩余时间（分钟，车机上报），满电显示「已充满」。
+    private var chargeRemainText: String {
+        guard let st = llb.status, st.isCharging else { return "" }
+        let soc = Double(st.soc.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        if soc >= 100 { return "已充满" }
+        let t = st.leftChargeTime.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let m = Int(t), m > 0 else { return "" }
+        if m >= 60 {
+            let h = m / 60, r = m % 60
+            return r == 0 ? "\(h)小时" : "\(h)小时\(r)分"
+        }
+        return "\(m)分"
+    }
+
+    /// 2.28：充电状态指示点 —— 充电中绿点、插枪黄点、未插枪灰点。
+    private var chargeStateDot: Color? {
+        guard let st = llb.status else { return nil }
+        if st.isCharging { return UI.ok }
+        if st.plugState == 1 { return UI.warn }
+        return UI.dim.opacity(0.55)
+    }
+
+    /// 2.30：第二格副标签 —— 充电中「充电中」、已插枪未充「未充电」、未插枪「未插枪」，
+    ///   与主文字（快充·时间 / 已插枪 / 充电状态）互补，两格保持对称。
+    private var chargeStateLabel: String {
+        guard let st = llb.status else { return "" }
+        if st.isCharging { return "充电中" }
+        switch st.plugState {
+        case .some(1): return "未充电"
+        case .some(0): return "未插枪"
+        default: return ""
         }
     }
 
@@ -11784,10 +11891,31 @@ struct MainView: View {
                 if !batteryTempText.isEmpty { heroStat(batteryTempText, "℃", "电池温度") }
                 if !motorTempText.isEmpty { heroStat(motorTempText, "℃", "电机温度") }
             }
+        } else if isPowered {
+            // 2.25：已启动/行驶中，但没拿到温度数据（多为 B 账号菱菱邦未登录）→ 给兜底提示，
+            // 不再整块留白让人误以为坏了。
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(llb.configured ? "暂无温度数据" : "未登录菱菱邦")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(UI.dim)
+                Text("登录后可看电池/电机温度")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim.opacity(0.7))
+            }
         } else if !isPowered && (!socText.isEmpty || !rangeText.isEmpty) {
             HStack(alignment: .top, spacing: 14) {
                 if !socText.isEmpty { heroStat(socText, "%", "剩余电量") }
                 if !rangeText.isEmpty { heroStat(rangeText, "km", "续航里程") }
+            }
+        } else if !isPowered {
+            // 2.25：熄火但也没拿到电量续航（同样多为 B 账号未登录）→ 兜底提示
+            VStack(alignment: .trailing, spacing: 4) {
+                Text(llb.configured ? "暂无车况数据" : "未登录菱菱邦")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundColor(UI.dim)
+                Text("登录后可看电量/续航")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim.opacity(0.7))
             }
         }
     }
@@ -12018,13 +12146,12 @@ struct MainView: View {
 
     private var heroBlock: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 1.64：标题行右侧放「方向 + 车机网络状态」（数据来自云端 lloc.dir / lloc.gsmol）
+            // 1.64：标题行左侧放「车机网络状态 + 方向」（数据来自云端 lloc.gsmol / lloc.dir）。
+            // 2.26：删掉原「当前状态」标题，车机在线与方向指示都移到左侧并排。
             HStack(spacing: 8) {
-                Text("当前状态")
-                    .font(.system(size: 11, weight: .semibold))
-                    .tracking(1.1)
-                    .foregroundColor(UI.dim)
-                Spacer(minLength: 6)
+                if let g = gsmTag {
+                    gsmTagView(g)
+                }
                 if liveSpeed > 0 {
                     if let d = dirText {
                         HStack(spacing: 3) {
@@ -12037,9 +12164,7 @@ struct MainView: View {
                         .foregroundColor(UI.dim)
                     }
                 }
-                if let g = gsmTag {
-                    gsmTagView(g)
-                }
+                Spacer(minLength: 6)
             }
 
             HStack(alignment: .center, spacing: 11) {
@@ -12056,6 +12181,7 @@ struct MainView: View {
                             .lineLimit(1)
                             .minimumScaleFactor(0.8)
                     }
+                    speedSnapshotNote
                 }
                 Spacer(minLength: 6)
                 heroReadout
@@ -12142,21 +12268,16 @@ struct MainView: View {
         VStack(spacing: 0) {
             Rectangle().fill(UI.line).frame(height: 1)
             HStack(spacing: 0) {
-                metricCell(value: e.connected ? "已连接" : "未连接",
-                           label: "蓝牙",
+                // 2.29：第一格 = 蓝牙，主文字带信号强度，副标签为连接状态。
+                metricCell(value: bleSignalLabel,
+                           label: bleCellText,
                            dot: e.connected ? UI.ok : nil,
                            isFirst: true)
                 metricDivider
-                metricCell(value: e.rssi > -120 ? "\(e.rssi) dBm" : "--",
-                           label: "信号 · 门限 \(Int(Store.shared.thr))",
-                           dot: nil)
-                metricDivider
-                // 2.06：第三格由「与车的距离」改为「车辆状态」（熄火 / 启动）。
-                // 原距离功能依赖手机 GPS + 车机回传经纬度，手机定位这条链当前未接通，
-                // 永远停在「车机没有回传定位」，没有信息量，故换成车机电源状态。
-                metricCell(value: e.vehStateText,
-                           label: "车辆状态",
-                           dot: vehStateDot)
+                // 2.30：第二格 = 充电状态（快充/慢充 · 剩余时间），副标签动态互补。
+                metricCell(value: chargeStateText,
+                           label: chargeStateLabel,
+                           dot: chargeStateDot)
             }
             Rectangle().fill(UI.line).frame(height: 1)
         }
@@ -12173,26 +12294,28 @@ struct MainView: View {
     }
 
     private func metricCell(value: String, label: String, dot: Color?, isFirst: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: 3) {
             Text(value)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(UI.text)
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
-            HStack(spacing: 4) {
-                if let d = dot {
-                    Circle().fill(d).frame(width: 4, height: 4)
+            if !label.isEmpty {
+                HStack(spacing: 4) {
+                    if let d = dot {
+                        Circle().fill(d).frame(width: 5, height: 5)
+                    }
+                    Text(label)
+                        .font(.system(size: 10))
+                        .foregroundColor(UI.dim)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
-                Text(label)
-                    .font(.system(size: 9.5))
-                    .foregroundColor(UI.dim)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, isFirst ? 0 : 14)
-        .padding(.vertical, 7)
+        .padding(.leading, isFirst ? 0 : 16)
+        .padding(.vertical, 8)
     }
 
     // MARK: 主操作
@@ -12236,9 +12359,11 @@ struct MainView: View {
                 engineStart = false
                 showEngine = true
             }
-            // 2.22：把「网络开锁/网络锁车」两个小按钮替换成「自动靠近开锁」开关，
-            // 与设置页「自动靠近开锁 / 离开落锁」是同一个开关（主页快捷入口，双向联动）。
-            miniToggle(title: "自动开锁",
+            // 2.22：把「网络开锁/网络锁车」两个小按钮替换成「自动模式」开关，
+            // 与设置页「自动靠近开锁 / 离开落锁」是同一个总开关（主页快捷入口，双向联动）。
+            // 2.25：标题从「自动开锁」改成「自动模式」——它管的是整个自动模式
+            // （靠近开锁 + 离开锁车 + 兜底扫描），不只是「自动开锁」这一项，名实相符。
+            miniToggle(title: "自动模式",
                        icon: e.running ? "bolt.circle.fill" : "bolt.circle",
                        isOn: Binding(get: { e.running },
                                      set: { on in if on { e.start() } else { e.stop() } }))
