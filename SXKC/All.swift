@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2300a"
+    static let buildTag = "b2310a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -13644,7 +13644,7 @@ struct LLBItem {
     static let all: [LLBItem] = [
         LLBItem(label: "电池健康度", unit: "%", kind: 0),
         LLBItem(label: "电池剩余度数", unit: "度", kind: 1),
-        LLBItem(label: "插枪状态", unit: "", kind: 2),
+        LLBItem(label: "功率 · 电流", unit: "", kind: 2),
         LLBItem(label: "电池温度", unit: "℃", kind: 3),
         LLBItem(label: "电机温度", unit: "℃", kind: 4),
         LLBItem(label: "控制器温度", unit: "℃", kind: 5),
@@ -13658,6 +13658,9 @@ struct LLBItem {
 struct LLBStatCell: View {
     let item: LLBItem
     let st: LLBStatus
+
+    /// 2.31：kind=2 格点击在「功率 ⇄ 电流」间切换。false=功率，true=电流。
+    @State private var showCurrent = false
 
     /// decimals：<0 原样（93 / 6.8），0 取整（温度），1 保留一位（电压 / 电流）
     static func num(_ s: String, decimals: Int) -> String {
@@ -13698,27 +13701,82 @@ struct LLBStatCell: View {
         return valueText == "—" ? "" : item.unit
     }
 
+    /// 2.31：kind=2 格子改显示「充电功率 + 充电电流」叠两行。
+    /// 功率 = 电压×|电流|÷1000（只在充电时估算），电流取绝对值。
+    private var powerVal: String {
+        guard st.isCharging,
+              let v = Double(st.voltage.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let a = Double(st.current.trimmingCharacters(in: .whitespacesAndNewlines)),
+              v > 0, a != 0 else { return "—" }
+        return String(format: "%.1f", v * abs(a) / 1000.0)
+    }
+
+    private var currentVal: String {
+        guard st.isCharging else { return "—" }
+        let t = st.current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if t.isEmpty { return "—" }
+        guard Double(t) != nil else { return t }
+        return LLBStatCell.mag(t, decimals: 1)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(item.label)
-                .font(.system(size: 11))
-                .foregroundColor(UI.dim)
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text(valueText)
-                    .font(.system(size: 17, weight: .semibold))
-                    .foregroundColor(UI.text)
+        if item.kind == 2 {
+            // 2.31：充电格点击在「功率 ⇄ 电流」间切换；未充电只显示居中「—」。
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.label)
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.65)
-                if !unitText.isEmpty {
-                    Text(unitText)
-                        .font(.system(size: 10, weight: .medium))
+                    .minimumScaleFactor(0.75)
+                if st.isCharging {
+                    Button {
+                        showCurrent.toggle()
+                    } label: {
+                        HStack(spacing: 0) {
+                            Text(showCurrent ? "电流 " : "功率 ")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(UI.dim)
+                            Text(showCurrent ? currentVal : powerVal)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(UI.text)
+                            Text(showCurrent ? " A" : " kW")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(UI.dim)
+                        }
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("—")
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundColor(UI.dim)
+                        .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        } else {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(item.label)
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                HStack(alignment: .firstTextBaseline, spacing: 2) {
+                    Text(valueText)
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(UI.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                    if !unitText.isEmpty {
+                        Text(unitText)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(UI.dim)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
