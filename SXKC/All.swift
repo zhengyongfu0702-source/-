@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2310a"
+    static let buildTag = "b2310b"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -13753,13 +13753,10 @@ struct LLBStatCell: View {
                     .minimumScaleFactor(0.7)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    HStack {
-                        Spacer(minLength: 0)
-                        Text("—")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundColor(UI.dim)
-                        Spacer(minLength: 0)
-                    }
+                    // 未充电：显示「KW · A」占位。
+                    Text("KW · A")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundColor(UI.text)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
