@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2230a"
+    static let buildTag = "b2240a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -11599,17 +11599,42 @@ struct MainView: View {
     /// 1.71：启动 / 行驶中车机清掉设防位不代表没锁（行车自动落锁）→ 已锁车
     /// 1.72：行驶中被手动解锁过（driveUnlocked）→ 如实显示未锁车
     /// 1.93：A 一直拿不到状态（armedKnown=false）时，用 B 云端锁态兜底，并标「云端锁态」
-    /// 2.23：状态大字扩成四种 —— 行驶中 / 已启动 / 未锁车 / 已锁车。
+    /// 2.24：状态大字四态 —— 行驶中（直接显示时速，不显示「行驶中」三个字）/
+    ///   已启动（显示 "Ready"）/ 未锁车 / 已锁车。
     ///   优先级：行驶中 > 已启动（READY 上电、含 ACC 通电、静止）> 锁态。
-    ///   车一旦启动/行驶，大字只显示启停/行驶，锁态退到次要位置（heroNote 下方不再挤）。
+    ///   车一旦启动/行驶，大字只显示时速或 Ready，锁态退到次要位置（heroNote 下方不再挤）。
     private var armedText: String {
-        if e.drivingNow { return "行驶中" }
-        if e.driveRunning { return "已启动" }
+        if e.driveRunning { return "Ready" }
         if !e.armedKnown {
             if let cl = cloudLock { return cl ? "已锁车" : "未锁车" }
             return "状态未知"
         }
         return e.armed ? "已锁车" : "未锁车"
+    }
+
+    /// 2.24：状态大字。行驶中时这里直接显示时速（数字 + km/h），不再显示「行驶中」文字；
+    ///   时速数字单独放大一档（36pt），比状态字更醒目；其余状态显示 armedText 文字。
+    @ViewBuilder
+    private var armedLabel: some View {
+        if e.drivingNow {
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(String(liveSpeed))
+                    .font(.system(size: 36, weight: .bold))
+                    .tracking(-0.6)
+                    .foregroundColor(UI.text)
+                Text("km/h")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(UI.dim)
+            }
+            .lineLimit(1)
+            .minimumScaleFactor(0.7)
+            .accessibilityLabel("车速 \(liveSpeed) km/h")
+        } else {
+            Text(armedText)
+                .font(.system(size: 30, weight: .bold))
+                .tracking(-0.6)
+                .foregroundColor(UI.text)
+        }
     }
 
     private var armedColor: Color {
@@ -11749,27 +11774,12 @@ struct MainView: View {
     /// 2.19：已启动/上电时，显示 B 账号「电机温度 + 电池温度」。
     /// 2.20：删掉原来的电压 / 温度 / 车速三项读数，只保留两档：
     ///   未启动（熄火）→ 剩余电量 + 续航里程；启动/上电 → 电池温度 + 电机温度。
-    /// 2.23：配合状态大字四态 —— 行驶中 → 时速；已启动（静止）→ 电池/电机温度；
-    ///   熄火 → 电量 + 续航。云端还没数据时什么都不占位，保持原来的留白。
+    /// 2.24：配合状态大字四态 —— 行驶中 → 时速（已上移到大字，这里显示温度）；
+    ///   已启动（静止）→ 电池/电机温度；熄火 → 电量 + 续航。
+    ///   云端还没数据时什么都不占位，保持原来的留白。
     @ViewBuilder
     private var heroReadout: some View {
-        if e.drivingNow {
-            // 行驶中：大字右侧显示时速
-            if liveSpeed > 0 {
-                HStack(alignment: .firstTextBaseline, spacing: 3) {
-                    Text(String(liveSpeed))
-                        .font(.system(size: 30, weight: .bold))
-                        .tracking(-0.6)
-                        .foregroundColor(UI.text)
-                    Text("km/h")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundColor(UI.dim)
-                }
-                .lineLimit(1)
-                .minimumScaleFactor(0.7)
-                .accessibilityLabel("车速 \(liveSpeed) km/h")
-            }
-        } else if isPowered && (!motorTempText.isEmpty || !batteryTempText.isEmpty) {
+        if isPowered && (!motorTempText.isEmpty || !batteryTempText.isEmpty) {
             HStack(alignment: .top, spacing: 14) {
                 if !batteryTempText.isEmpty { heroStat(batteryTempText, "℃", "电池温度") }
                 if !motorTempText.isEmpty { heroStat(motorTempText, "℃", "电机温度") }
@@ -12039,10 +12049,7 @@ struct MainView: View {
                             .fill(armedColor)
                             .frame(width: 8, height: 8)
                             .padding(.leading, 1)
-                        Text(armedText)
-                            .font(.system(size: 30, weight: .bold))
-                            .tracking(-0.6)
-                            .foregroundColor(UI.text)
+                        armedLabel
                     }
                     if let n = heroNote {
                         noteLine(n.text, color: n.color, bold: n.text.hasPrefix("✓"))
