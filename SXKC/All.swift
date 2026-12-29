@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2310b"
+    static let buildTag = "b2310c"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -10966,6 +10966,8 @@ enum UI {
     static let warn   = dyn(rgb(180, 83, 9),    rgb(255, 159, 10))
     static let ok     = dyn(rgb(30, 142, 78),   rgb(48, 209, 88))
     static let bad    = dyn(rgb(215, 0, 21),    rgb(255, 69, 58))
+    /// 2.32：充电快充指示橙（区别于 warn 黄，避免快充被误认成「异常/警告」）。
+    static let orange = dyn(rgb(230, 120, 20),  rgb(255, 150, 30))
     /// 1.60 起卡片不再投影（保留常量以免旧页面引用报错）。
     static let shadow = dyn(rgb(0, 0, 0, 0),    rgb(0, 0, 0, 0))
 }
@@ -11711,33 +11713,39 @@ struct MainView: View {
         e.log("▶ 打开地图页")
     }
 
-    /// 2.28：第一格「蓝牙」—— 只显示连接状态（已连接 / 未连接）。
+    /// 2.32：第一格「蓝牙」—— 标题固定「蓝牙」，连接状态用圆点颜色表示。
     private var bleCellText: String {
-        return e.connected ? "已连接" : "未连接"
+        return "蓝牙"
     }
 
-    /// 2.29：第一格副标签「蓝牙 · 信号强度」。例：`蓝牙 · -58dBm`。
+    /// 2.32：第一格 = 信号强度（如 `-58dBm`），连不上显示 `--`。
+    ///   圆点（绿=已连接 / 灰=未连接）在 bleCell 里画。
     private var bleSignalLabel: String {
         let rssi = e.rssi > -120 ? "\(e.rssi)dBm" : "--"
-        return "蓝牙 · \(rssi)"
+        return rssi
     }
 
-    /// 2.30：第二格「充电状态」—— 未插枪只显示「充电状态」四个字占位；
-    ///   插枪后检测快充/慢充，充电中显示「快充 · 时间」/「慢充 · 时间」，
-    ///   不再显示「充电状态」字样。
+    /// 2.32：第二格「充电」—— 单行「充电 ● 状态」。
+    ///   未插枪「充电状态」占位 → 现在返回「未插枪」；已插枪「已插枪」；
+    ///   充电中返回「快充 · 时间」/「慢充 · 时间」。
+    /// 2.32：充电格主词 —— 充电中「快充/慢充」，否则固定「充电」。
+    private var chargeHeadText: String {
+        guard let st = llb.status, st.isCharging else { return "充电" }
+        let kind = chargeKindText
+        return kind.isEmpty ? "充电" : kind
+    }
+
+    /// 2.32：充电格后缀 —— 未插枪/已插枪/剩XX分钟/已充满。
     private var chargeStateText: String {
-        guard let st = llb.status else { return "充电状态" }
+        guard let st = llb.status else { return "未插枪" }
         if st.isCharging {
-            let kind = chargeKindText
             let remain = chargeRemainText
-            if kind.isEmpty { return remain.isEmpty ? "充电中" : remain }
-            if remain.isEmpty { return kind }
-            return "\(kind) · \(remain)"
+            return remain.isEmpty ? "充电中" : remain
         }
         switch st.plugState {
         case .some(1): return "已插枪"
-        case .some(0): return "充电状态"
-        default: return "充电状态"
+        case .some(0): return "未插枪"
+        default: return "未插枪"
         }
     }
 
@@ -11751,7 +11759,8 @@ struct MainView: View {
         return "慢充"
     }
 
-    /// 2.29：充电剩余时间（分钟，车机上报），满电显示「已充满」。
+    /// 2.32：充电剩余时间（分钟，车机上报），满电返回「已充满」。
+    ///   格式「剩35分钟」/「剩1小时20分」。
     private var chargeRemainText: String {
         guard let st = llb.status, st.isCharging else { return "" }
         let soc = Double(st.soc.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
@@ -11760,29 +11769,47 @@ struct MainView: View {
         guard let m = Int(t), m > 0 else { return "" }
         if m >= 60 {
             let h = m / 60, r = m % 60
-            return r == 0 ? "\(h)小时" : "\(h)小时\(r)分"
+            return r == 0 ? "剩\(h)小时" : "剩\(h)小时\(r)分"
         }
-        return "\(m)分"
+        return "剩\(m)分钟"
     }
 
-    /// 2.28：充电状态指示点 —— 充电中绿点、插枪黄点、未插枪灰点。
+    /// 2.32：充电状态指示点 —— 五种状态各一色：
+    ///   未插枪灰、已插枪黄、慢充蓝、快充橙、满电绿。
     private var chargeStateDot: Color? {
         guard let st = llb.status else { return nil }
-        if st.isCharging { return UI.ok }
+        if st.isCharging {
+            // 满电绿；否则按快/慢充分色。
+            let soc = Double(st.soc.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            if soc >= 100 { return UI.ok }
+            return chargeKindText == "快充" ? UI.orange : UI.accent
+        }
         if st.plugState == 1 { return UI.warn }
         return UI.dim.opacity(0.55)
     }
 
-    /// 2.30：第二格副标签 —— 充电中「充电中」、已插枪未充「未充电」、未插枪「未插枪」，
-    ///   与主文字（快充·时间 / 已插枪 / 充电状态）互补，两格保持对称。
-    private var chargeStateLabel: String {
-        guard let st = llb.status else { return "" }
-        if st.isCharging { return "充电中" }
-        switch st.plugState {
-        case .some(1): return "未充电"
-        case .some(0): return "未插枪"
-        default: return ""
+    // MARK: 2.32 车机状态点 —— 做成小地图右上角圆点（只留点，不带文字）
+
+    /// 车机状态点颜色：在线绿 / 到期黄 / 离线灰；没拿到车况不显示点。
+    private var gsmCellDot: Color? {
+        return gsmTag?.color
+    }
+
+    /// 2.32：车机最后上报时间（A 账号 `sdt`，秒）。没拿到返回空。
+    private var gsmTimeText: String {
+        guard let c = e.car, c.sdt > 0 else { return "" }
+        return CarAPI.fmt("HH:mm", Date(timeIntervalSince1970: TimeInterval(c.sdt)))
+    }
+
+    /// 2.32：车辆信息采集时间（B 账号 `collectTime`，取 HH:mm）。
+    private var llbTimeText: String {
+        guard let st = llb.status, !st.collectTime.isEmpty else { return "" }
+        let parts = st.collectTime.split(separator: " ")
+        if parts.count >= 2 {
+            let t = String(parts[1])
+            return t.count >= 5 ? String(t.prefix(5)) : t
         }
+        return st.collectTime
     }
 
     // MARK: 1.64 车况读数（电压 / 温度 / 车速）与方向 / 车机信号
@@ -11833,14 +11860,6 @@ struct MainView: View {
         if s.isEmpty { return "" }
         guard let v = Double(s) else { return s }
         return v == v.rounded() ? String(format: "%.0f", v) : String(format: "%.1f", v)
-    }
-
-    /// 行驶方向八方位文字；平台没给（-1）就是 nil。停车时方向无意义，只在行驶时显示。
-    private var dirText: String? {
-        guard let c = e.car, c.dir >= 0, c.dir < 360 else { return nil }
-        let names = ["北", "东北", "东", "东南", "南", "西南", "西", "西北"]
-        let i = Int((Double(c.dir) + 22.5) / 45.0) % 8
-        return names[i]
     }
 
     /// 1.70：车机网络状态。原版 `lloc.gsmol` **不是信号强度**，只有三种取值：
@@ -11937,18 +11956,6 @@ struct MainView: View {
                 .font(.system(size: 13))
                 .foregroundColor(UI.dim)
         }
-    }
-
-    private func gsmTagView(_ g: (text: String, color: Color)) -> some View {
-        HStack(spacing: 4) {
-            Circle()
-                .fill(g.color)
-                .frame(width: 6, height: 6)
-            Text(g.text)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(UI.dim)
-        }
-        .accessibilityLabel(g.text)
     }
 
     // MARK: 1.65 主界面下拉刷新（iOS 14 没有原生 .refreshable，自绘）
@@ -12084,7 +12091,6 @@ struct MainView: View {
                     actionBlock
                     miniBlock
                     llbBlock
-                    refreshButton
                     footer
                 }
                 .padding(.bottom, 26)
@@ -12146,26 +12152,8 @@ struct MainView: View {
 
     private var heroBlock: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // 1.64：标题行左侧放「车机网络状态 + 方向」（数据来自云端 lloc.gsmol / lloc.dir）。
-            // 2.26：删掉原「当前状态」标题，车机在线与方向指示都移到左侧并排。
-            HStack(spacing: 8) {
-                if let g = gsmTag {
-                    gsmTagView(g)
-                }
-                if liveSpeed > 0 {
-                    if let d = dirText {
-                        HStack(spacing: 3) {
-                            Image(systemName: "location.north.fill")
-                                .font(.system(size: 9, weight: .bold))
-                                .rotationEffect(.degrees(Double(e.car?.dir ?? 0)))
-                            Text(d)
-                                .font(.system(size: 11, weight: .medium))
-                        }
-                        .foregroundColor(UI.dim)
-                    }
-                }
-                Spacer(minLength: 6)
-            }
+            // 2.31：原「车机在线 + 方向」这一行已收纳到下方 metricsBlock 的第三格，
+            // 这里不再单独显示，直接进入大字状态区。
 
             HStack(alignment: .center, spacing: 11) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -12222,27 +12210,40 @@ struct MainView: View {
         let name = e.devName.isEmpty ? "我的车" : e.devName
         let place = e.placeText.isEmpty ? "查看车辆位置" : e.placeText
         return Button(action: { toggleMap() }) {
-            ZStack(alignment: .bottom) {
-                MiniMapView(lat: c.lat, lng: c.lng, title: name)
-                    .frame(height: 120)
-                    .frame(maxWidth: .infinity)
+            ZStack(alignment: .topTrailing) {
+                ZStack(alignment: .bottom) {
+                    MiniMapView(lat: c.lat, lng: c.lng, title: name)
+                        .frame(height: 120)
+                        .frame(maxWidth: .infinity)
 
-                HStack(spacing: 6) {
-                    Image(systemName: "mappin")
-                        .font(.system(size: 12))
-                        .foregroundColor(UI.dim)
-                    Text(place)
-                        .font(.system(size: 12))
-                        .foregroundColor(UI.text)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundColor(UI.dim.opacity(0.6))
+                    HStack(spacing: 6) {
+                        Image(systemName: "mappin")
+                            .font(.system(size: 12))
+                            .foregroundColor(UI.dim)
+                        Text(place)
+                            .font(.system(size: 12))
+                            .foregroundColor(UI.text)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(UI.dim.opacity(0.6))
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 9)
+                    .background(UI.card.opacity(0.92))
                 }
-                .padding(.horizontal, 11)
-                .padding(.vertical, 9)
-                .background(UI.card.opacity(0.92))
+
+                // 2.32：车机状态点 —— 只留圆点（在线绿/到期黄/离线灰），不带文字。
+                if let d = gsmCellDot {
+                    Circle()
+                        .fill(d)
+                        .frame(width: 8, height: 8)
+                        .overlay(
+                            Circle().stroke(UI.card, lineWidth: 1.5)
+                        )
+                        .padding(9)
+                }
             }
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
@@ -12268,23 +12269,111 @@ struct MainView: View {
         VStack(spacing: 0) {
             Rectangle().fill(UI.line).frame(height: 1)
             HStack(spacing: 0) {
-                // 2.29：第一格 = 蓝牙，主文字带信号强度，副标签为连接状态。
-                metricCell(value: bleSignalLabel,
-                           label: bleCellText,
-                           dot: e.connected ? UI.ok : nil,
-                           isFirst: true)
+                // 2.32：第一格 = 蓝牙，单行「蓝牙 ● -58dBm」。
+                //   点颜色表示连接状态：绿=已连接 / 灰=未连接。
+                bleCell
                 metricDivider
-                // 2.30：第二格 = 充电状态（快充/慢充 · 剩余时间），副标签动态互补。
+                // 2.32：第二格 = 刷新（合并底部「刷新车辆状态」+ 车辆信息卡 ↻），
+                //   点一下走 e.manualRefresh()（内部已双账号全刷新）。
+                refreshCell
+                metricDivider
+                // 2.30：第三格 = 充电状态（快充/慢充 · 剩余时间），副标签动态互补。
                 // 2.31：点这格弹「充电详情」。
-                metricCell(value: chargeStateText,
-                           label: chargeStateLabel,
-                           dot: chargeStateDot,
-                           onTap: { llb.showChargeSheet = true })
+                // 2.32：改成单行「充电 ● 状态」，与蓝牙格对称。
+                chargeCell
             }
             Rectangle().fill(UI.line).frame(height: 1)
         }
         .padding(.horizontal, 20)
         .padding(.top, 12)
+    }
+
+    /// 2.32：充电格单行排版 ——「充电 ● 状态」，圆点夹在文字与状态之间。
+    ///   点整格弹「充电详情」。圆点：绿=充电中 / 黄=已插枪 / 灰=未插枪。
+    private var chargeCell: some View {
+        HStack(spacing: 5) {
+            Text(chargeHeadText)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(UI.text)
+                .lineLimit(1)
+            Circle()
+                .fill(chargeStateDot ?? UI.dim.opacity(0.55))
+                .frame(width: 5, height: 5)
+            Text(chargeStateText)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(UI.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.leading, 16)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            llb.showChargeSheet = true
+        }
+    }
+
+    /// 2.32：蓝牙格单行排版 ——「蓝牙 ● -58dBm」，圆点夹在文字与信号之间。
+    private var bleCell: some View {
+        HStack(spacing: 5) {
+            Text(bleCellText)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(UI.text)
+                .lineLimit(1)
+            Circle()
+                .fill(e.connected ? UI.ok : UI.dim.opacity(0.55))
+                .frame(width: 5, height: 5)
+            Text(bleSignalLabel)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(UI.text)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+    }
+
+    /// 2.32：第二格刷新按钮，居中竖排两行时间（车机 / 车控）。
+    ///   整格就是一个大按钮，点一下触发 e.manualRefresh()（双账号全刷新）；
+    ///   刷新过程中整格显示「读取中…」。无顶部图标，与左右格视觉一致。
+    private var refreshCell: some View {
+        Button(action: {
+            Haptic.tap()
+            e.manualRefresh()
+        }) {
+            VStack(alignment: .center, spacing: 2) {
+                if e.refreshing {
+                    Text("读取中…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(UI.dim)
+                        .lineLimit(1)
+                } else {
+                    if !gsmTimeText.isEmpty {
+                        Text("车机 \(gsmTimeText)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(UI.text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    if !llbTimeText.isEmpty {
+                        Text("车控 \(llbTimeText)")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundColor(UI.text)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.leading, 16)
+            .padding(.vertical, 6)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+        .disabled(e.refreshing)
+        .accessibilityLabel("刷新车辆状态")
     }
 
     private var metricDivider: some View {
@@ -12293,35 +12382,6 @@ struct MainView: View {
             .frame(width: 1)
             .padding(.vertical, 7)
             .padding(.leading, 14)
-    }
-
-    private func metricCell(value: String, label: String, dot: Color?, isFirst: Bool = false, onTap: (() -> Void)? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(value)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(UI.text)
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
-            if !label.isEmpty {
-                HStack(spacing: 4) {
-                    if let d = dot {
-                        Circle().fill(d).frame(width: 5, height: 5)
-                    }
-                    Text(label)
-                        .font(.system(size: 10))
-                        .foregroundColor(UI.dim)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                }
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.leading, isFirst ? 0 : 16)
-        .padding(.vertical, 8)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            onTap?()
-        }
     }
 
     // MARK: 主操作
@@ -12475,25 +12535,7 @@ struct MainView: View {
         }
     }
 
-    // MARK: 刷新与页脚
-
-    private var refreshButton: some View {
-        Button(action: {
-            Haptic.tap()
-            e.manualRefresh()
-        }) {
-            Text(e.refreshing ? "读取中…" : "刷新车辆状态")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundColor(e.refreshing ? UI.dim : UI.accent)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 12)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(PlainButtonStyle())
-        .disabled(e.refreshing)
-        .padding(.horizontal, 20)
-        .padding(.top, 2)
-    }
+    // MARK: 页脚
 
     private var footer: some View {
         Text("作者：胖胖胖 · 微信 zhengyongfu")
@@ -14010,19 +14052,6 @@ struct VehicleInfoCard: View {
         self.onOpen = onOpen
     }
 
-    private var trailingText: String {
-        if !llb.configured { return "未连接" }
-        if let st = llb.status, !st.collectTime.isEmpty {
-            return "更新 " + VehicleInfoCard.shortTime(st.collectTime)
-        }
-        return llb.loading ? "读取中" : "点击读取"
-    }
-
-    private var trailingColor: Color {
-        if !llb.configured { return UI.accent }
-        return UI.dim
-    }
-
     static func shortTime(_ s: String) -> String {
         let parts = s.split(separator: " ")
         if parts.count >= 2 {
@@ -14039,34 +14068,8 @@ struct VehicleInfoCard: View {
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundColor(UI.text)
                     .lineLimit(1)
+                // 2.32：标题右侧「更新 18:09」已移到主页指标栏第二格刷新格，这里删掉。
                 Spacer(minLength: 4)
-                Text(trailingText)
-                    .font(.system(size: 11))
-                    .foregroundColor(trailingColor)
-                    .lineLimit(1)
-                if llb.configured {
-                    Button(action: {
-                        Haptic.tap()
-                        llb.refresh()
-                    }) {
-                        Group {
-                            if llb.loading {
-                                ProgressView()
-                                    .progressViewStyle(CircularProgressViewStyle(tint: UI.dim))
-                                    .scaleEffect(0.55)
-                            } else {
-                                Image(systemName: "arrow.clockwise")
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(UI.accent)
-                            }
-                        }
-                        .frame(width: 26, height: 26)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(PlainButtonStyle())
-                    .disabled(llb.loading)
-                    .accessibilityLabel("刷新车辆信息")
-                }
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(UI.dim.opacity(0.55))
@@ -14076,15 +14079,6 @@ struct VehicleInfoCard: View {
                 LLBGrid9(st: st, spacing: 10, colSpacing: 8)
                 Rectangle().fill(UI.line).frame(height: 1)
                 LLBGrid8(st: st, trip: llb.yesterdayTrip, spacing: 10, colSpacing: 8)
-                // 1.93：刷新结论直接显示在卡片上（「✓ 已是最新（车机采集 15:49:32）」等）
-                if !llb.note.isEmpty {
-                    Text(llb.note)
-                        .font(.system(size: 10.5))
-                        .foregroundColor(llb.note.hasPrefix("✗") ? UI.warn : UI.dim)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
             } else if llb.configured {
                 Text(llb.loading ? "正在读取车辆信息…" : (llb.note.isEmpty ? "点一下读取车辆信息与预约充电" : llb.note))
                     .font(.system(size: 12))
