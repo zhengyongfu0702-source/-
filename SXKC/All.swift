@@ -13956,11 +13956,16 @@ struct LLBGrid9: View {
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
             ForEach(0..<3, id: \.self) { r in
-                HStack(alignment: .top, spacing: colSpacing) {
-                    ForEach(0..<3, id: \.self) { c in
-                        LLBStatCell(item: LLBItem.all[r * 3 + c], st: st)
+                GeometryReader { geo in
+                    let w = (geo.size.width - colSpacing * 2) / 3
+                    HStack(alignment: .top, spacing: colSpacing) {
+                        ForEach(0..<3, id: \.self) { c in
+                            LLBStatCell(item: LLBItem.all[r * 3 + c], st: st)
+                                .frame(width: w, alignment: .leading)
+                        }
                     }
                 }
+                .frame(height: 40)
             }
         }
     }
@@ -13976,11 +13981,16 @@ struct LLBGrid8: View {
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
             ForEach(0..<2, id: \.self) { r in
-                HStack(alignment: .top, spacing: colSpacing) {
-                    ForEach(0..<4, id: \.self) { c in
-                        LLBExtraCell(item: LLBExtraItem.all[r * 4 + c], st: st, trip: trip)
+                GeometryReader { geo in
+                    let w = (geo.size.width - colSpacing * 3) / 4
+                    HStack(alignment: .top, spacing: colSpacing) {
+                        ForEach(0..<4, id: \.self) { c in
+                            LLBExtraCell(item: LLBExtraItem.all[r * 4 + c], st: st, trip: trip)
+                                .frame(width: w, alignment: .leading)
+                        }
                     }
                 }
+                .frame(height: 40)
             }
         }
     }
