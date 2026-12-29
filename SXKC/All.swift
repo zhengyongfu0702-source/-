@@ -13736,7 +13736,7 @@ struct LLBStatCell: View {
                     .foregroundColor(UI.dim)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 if st.isCharging {
                     HStack(spacing: 0) {
                         Text(showCurrent ? "电流 " : "功率 ")
@@ -13751,22 +13751,22 @@ struct LLBStatCell: View {
                     }
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .center)
                 } else {
-                    // 未充电：显示「KW · A」占位，与标题左对齐。
+                    // 未充电：显示「KW · A」占位，居中。
                     Text("KW · A")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundColor(UI.text)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .center)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
             .contentShape(Rectangle())
             .highPriorityGesture(TapGesture().onEnded {
                 if st.isCharging { showCurrent.toggle() }
             })
         } else {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(spacing: 3) {
                 Text(item.label)
                     .font(.system(size: 11))
                     .foregroundColor(UI.dim)
@@ -13785,7 +13785,7 @@ struct LLBStatCell: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .center)
         }
     }
 }
@@ -13920,7 +13920,7 @@ struct LLBExtraCell: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(spacing: 3) {
             Text(item.label)
                 .font(.system(size: 10.5))
                 .foregroundColor(UI.dim)
@@ -13939,7 +13939,7 @@ struct LLBExtraCell: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 }
 
