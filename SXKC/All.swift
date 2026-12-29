@@ -13753,10 +13753,11 @@ struct LLBStatCell: View {
                     .minimumScaleFactor(0.7)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    // 未充电：显示「KW · A」占位。
+                    // 未充电：显示「KW · A」占位，与标题左对齐。
                     Text("KW · A")
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundColor(UI.text)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
