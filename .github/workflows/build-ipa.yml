@@ -4,8 +4,13 @@ name: build-ipa
 on:
   push:
     branches: [ main, master ]
-  pull_request:
   workflow_dispatch:
+
+# 免费账号 macOS runner 并发只有 1，排队是常态。
+# 连续上传多次时，这里会取消上一个还没开始的排队任务，避免堆积越排越长。
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -15,6 +20,15 @@ jobs:
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
+
+      # 缓存 Xcode 编译产物，第二次起编译明显更快。
+      - name: 缓存 Xcode derivedData
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: deriveddata-${{ runner.os }}-${{ hashFiles('**/*.swift') }}
+          restore-keys: |
+            deriveddata-${{ runner.os }}-
 
       # ──────────────────────────────────────────────────────────────
       # 图标是「装到手机上才看得见」的东西，也是最容易翻车的地方：
@@ -92,7 +106,11 @@ jobs:
         run: xcodebuild -version
 
       - name: 安装 XcodeGen
-        run: brew install xcodegen
+        run: |
+          # 机器上已经装过就不重装，省掉每次 brew 的 1~3 分钟。
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
 
       - name: 生成 Xcode 工程
         run: xcodegen generate
