@@ -2282,6 +2282,20 @@ enum StoreKey {
     /// 本次充电已经提醒过的电量里程碑（0 / 80 / 91 / 100）
     static let llbChargeMilestone = "llb_charge_milestone"
 
+    // MARK: 2.33 每日能耗历史（里程 / 耗电 / 充电度数，永久保留）
+
+    /// 每日能耗历史记录（JSON 数组，永久保留，不设上限）
+    static let energyHistory = "energy_history"
+    /// 本次充电开始时的剩余度数锚点（kWh 字符串），未在充电时为空
+    static let energyChargeStartKwh = "energy_charge_start_kwh"
+    /// 当日已充入度数累计（kWh 字符串，跨天由日期键 energyChargeDay 判定重置）
+    static let energyChargeDay = "energy_charge_day"
+    static let energyChargeDayKwh = "energy_charge_day_kwh"
+    /// 2.34：当日充电费用累计（元，字符串，跨天由日期键 energyChargeDay 判定重置）
+    static let energyChargeDayCost = "energy_charge_day_cost"
+    /// 2.35：充电记录（每次充电一条，JSON 数组，永久保留）
+    static let chargeRecords = "charge_records"
+
     // MARK: 1.96 菱菱邦（B 账号）多账号槽位：账号一~账号四
 
     /// 槽位列表（JSON：id / 备注名 / 手机号）。密码不在这里，只存 Keychain（`Keychain.slotPasswordKey(id)`）
@@ -2668,6 +2682,90 @@ final class Store {
         set { putNum(StoreKey.llbChargeMilestone, newValue) }
     }
 
+    // MARK: - 2.33 每日能耗历史
+
+    /// 读每日能耗历史（按日期升序）。失败 / 空返回 []。
+    func loadEnergyHistory() -> [EnergyDay] {
+        guard let s = d.string(forKey: StoreKey.energyHistory),
+              let data = s.data(using: .utf8),
+              let list = try? JSONDecoder().decode([EnergyDay].self, from: data) else {
+            return []
+        }
+        return list.sorted { $0.day < $1.day }
+    }
+
+    /// 写每日能耗历史（按日期去重、升序后落盘）
+    func saveEnergyHistory(_ list: [EnergyDay]) {
+        var dict: [String: EnergyDay] = [:]
+        for e in list { dict[e.day] = e }   // 同日覆盖，保留最新
+        let sorted = dict.values.sorted { $0.day < $1.day }
+        if let data = try? JSONEncoder().encode(sorted),
+           let s = String(data: data, encoding: .utf8) {
+            d.set(s, forKey: StoreKey.energyHistory)
+        }
+    }
+
+    /// 追加 / 更新某一天的能耗记录（读完-改-写回）
+    func upsertEnergyDay(_ day: EnergyDay) {
+        var list = loadEnergyHistory()
+        list.removeAll { $0.day == day.day }
+        list.append(day)
+        saveEnergyHistory(list)
+    }
+
+    /// 本次充电开始时的剩余度数锚点（kWh 字符串）
+    var energyChargeStartKwh: String {
+        get { return str(StoreKey.energyChargeStartKwh) }
+        set { put(StoreKey.energyChargeStartKwh, newValue) }
+    }
+
+    /// 当日充电度数累计所属的日期（yyyy-MM-dd，用于跨天清零）
+    var energyChargeDay: String {
+        get { return str(StoreKey.energyChargeDay) }
+        set { put(StoreKey.energyChargeDay, newValue) }
+    }
+
+    /// 当日已充入度数累计（kWh 字符串）
+    var energyChargeDayKwh: String {
+        get { return str(StoreKey.energyChargeDayKwh) }
+        set { put(StoreKey.energyChargeDayKwh, newValue) }
+    }
+
+    /// 2.34：当日充电费用累计（元，字符串）
+    var energyChargeDayCost: String {
+        get { return str(StoreKey.energyChargeDayCost) }
+        set { put(StoreKey.energyChargeDayCost, newValue) }
+    }
+
+    // MARK: - 2.35 充电记录（每次充电一条）
+
+    /// 读充电记录（按开始时间升序）。失败 / 空返回 []。
+    func loadChargeRecords() -> [ChargeRecord] {
+        guard let s = d.string(forKey: StoreKey.chargeRecords),
+              let data = s.data(using: .utf8),
+              let list = try? JSONDecoder().decode([ChargeRecord].self, from: data) else {
+            return []
+        }
+        return list.sorted { $0.startAt < $1.startAt }
+    }
+
+    /// 写充电记录（按开始时间升序后落盘）
+    func saveChargeRecords(_ list: [ChargeRecord]) {
+        let sorted = list.sorted { $0.startAt < $1.startAt }
+        if let data = try? JSONEncoder().encode(sorted),
+           let s = String(data: data, encoding: .utf8) {
+            d.set(s, forKey: StoreKey.chargeRecords)
+        }
+    }
+
+    /// 追加 / 更新一条充电记录（按 id 去重）
+    func upsertChargeRecord(_ rec: ChargeRecord) {
+        var list = loadChargeRecords()
+        list.removeAll { $0.id == rec.id }
+        list.append(rec)
+        saveChargeRecords(list)
+    }
+
     // MARK: - 1.96 菱菱邦多账号槽
 
     /// 默认 4 个空槽（账号一~账号四）；已存的 JSON 缺槽位 / 解析失败时补全
@@ -2785,6 +2883,144 @@ struct ACarState: Codable {
     var placeText: String
     /// 缓存写入时刻（秒级时间戳）
     var cachedAt: Int64
+}
+
+/// 2.33：一天的能耗统计（里程 / 耗电 / 充电度数 / 百公里电耗）。
+/// 永久保留，按「日期」一天一条，`upsertEnergyDay` 保证同日只留最新。
+struct EnergyDay: Codable, Identifiable, Equatable {
+    /// 日期 "yyyy-MM-dd"
+    var day: String
+    /// 当日行驶里程（公里，小数）
+    var km: Double
+    /// 当日耗电（度 / kWh，小数）
+    var usedKwh: Double
+    /// 当日充入度数（度 / kWh，小数）
+    var chargedKwh: Double
+    /// 2.34：当日充电费用（元，手动填写累加，小数）
+    var chargedCost: Double
+
+    var id: String { return day }
+
+    /// 百公里电耗（度 / 100km）。里程不足 1 km 或耗电为 0 时返回 nil。
+    var per100km: Double? {
+        guard km >= 0.1 && usedKwh > 0 else { return nil }
+        return usedKwh / km * 100
+    }
+}
+
+/// 2.35：一次充电记录（每次充电一条，永久保留）。
+/// 充电开始时记锚点（时间 / 剩余度数 / 车机坐标），结束时算出充入度数并落盘，
+/// 位置由车机坐标反查地名（高德 regeo），费用由用户手动按次填写。
+struct ChargeRecord: Codable, Identifiable, Equatable {
+    /// 唯一 id：充电开始时刻（秒级时间戳字符串），同一次充电只留一条
+    var id: String
+    /// 充电开始时刻（秒级时间戳）
+    var startAt: Int64
+    /// 充电结束时刻（秒级时间戳）；0 = 还没结束（异常中断 / 仍在充）
+    var endAt: Int64
+    /// 开始剩余电量度数（kWh）
+    var startKwh: Double
+    /// 结束剩余电量度数（kWh）
+    var endKwh: Double
+    /// 本次充入度数（kWh）
+    var gainedKwh: Double
+    /// 充电费用（元，手动按次填写）
+    var cost: Double
+    /// 充电开始时的车机坐标（WGS-84，0 = 没拿到）
+    var lat: Double
+    var lng: Double
+    /// 充电位置地名（高德逆地理，空 = 没反查到 / 没坐标）
+    var place: String
+    /// 2.37：充电方式（0 = 慢充，1 = 快充）
+    var chargeType: Int
+
+    /// JSON 键（与字段同名）
+    enum CodingKeys: String, CodingKey {
+        case id, startAt, endAt, startKwh, endKwh, gainedKwh, cost, lat, lng, place, chargeType
+    }
+
+    /// 完整构造（chargeType 默认慢充，兼容旧调用）
+    init(id: String, startAt: Int64, endAt: Int64, startKwh: Double, endKwh: Double,
+         gainedKwh: Double, cost: Double, lat: Double, lng: Double, place: String,
+         chargeType: Int = 0) {
+        self.id = id
+        self.startAt = startAt
+        self.endAt = endAt
+        self.startKwh = startKwh
+        self.endKwh = endKwh
+        self.gainedKwh = gainedKwh
+        self.cost = cost
+        self.lat = lat
+        self.lng = lng
+        self.place = place
+        self.chargeType = chargeType
+    }
+
+    /// 自定义解码：旧数据没有 chargeType 字段时默认慢充（0），保证向后兼容。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        startAt = try c.decode(Int64.self, forKey: .startAt)
+        endAt = try c.decodeIfPresent(Int64.self, forKey: .endAt) ?? 0
+        startKwh = try c.decodeIfPresent(Double.self, forKey: .startKwh) ?? 0
+        endKwh = try c.decodeIfPresent(Double.self, forKey: .endKwh) ?? 0
+        gainedKwh = try c.decodeIfPresent(Double.self, forKey: .gainedKwh) ?? 0
+        cost = try c.decodeIfPresent(Double.self, forKey: .cost) ?? 0
+        lat = try c.decodeIfPresent(Double.self, forKey: .lat) ?? 0
+        lng = try c.decodeIfPresent(Double.self, forKey: .lng) ?? 0
+        place = try c.decodeIfPresent(String.self, forKey: .place) ?? ""
+        chargeType = try c.decodeIfPresent(Int.self, forKey: .chargeType) ?? 0
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(startAt, forKey: .startAt)
+        try c.encode(endAt, forKey: .endAt)
+        try c.encode(startKwh, forKey: .startKwh)
+        try c.encode(endKwh, forKey: .endKwh)
+        try c.encode(gainedKwh, forKey: .gainedKwh)
+        try c.encode(cost, forKey: .cost)
+        try c.encode(lat, forKey: .lat)
+        try c.encode(lng, forKey: .lng)
+        try c.encode(place, forKey: .place)
+        try c.encode(chargeType, forKey: .chargeType)
+    }
+
+    /// 充入度数（优先用落盘值；没算出来时用起止差兜底）
+    var kwh: Double {
+        if gainedKwh > 0 { return gainedKwh }
+        if endKwh > startKwh { return endKwh - startKwh }
+        return 0
+    }
+
+    /// 2.36：本次单价（元 / 度）。费用与度数都有效时才返回，否则 nil。
+    var pricePerKwh: Double? {
+        let k = kwh
+        guard k > 0.001, cost > 0 else { return nil }
+        return cost / k
+    }
+
+    /// 2.37：充电方式文案
+    var chargeTypeText: String { return chargeType == 1 ? "快充" : "慢充" }
+
+    /// 2.37：充电耗时（秒）。没结束时间或异常时返回 0。
+    var durationSec: Int64 {
+        guard endAt > startAt else { return 0 }
+        return endAt - startAt
+    }
+
+    /// 2.37：充电耗时文案（如「3小时45分」「42分钟」）
+    var durationText: String {
+        let s = durationSec
+        guard s > 0 else { return "—" }
+        let mins = s / 60
+        if mins < 1 { return "不足1分钟" }
+        let h = mins / 60
+        let m = mins % 60
+        if h > 0 { return m > 0 ? "\(h)小时\(m)分" : "\(h)小时" }
+        return "\(m)分钟"
+    }
 }
 
 
@@ -5077,6 +5313,10 @@ final class LLBStore: ObservableObject {
     @Published var estSpeedKph = 0
     /// 1.93：今日能耗摘要（「今日 2 km · 0.5 度 · 百公里 25.0 度」），没数据为空
     @Published var ecoText = ""
+    /// 2.33：每日能耗历史（含今日），供能耗统计页展示；升序（最早在前）
+    @Published var energyHistory: [EnergyDay] = []
+    /// 2.35：充电记录（每次充电一条，含时间/度数/费用/位置）；升序（最早在前）
+    @Published var chargeRecords: [ChargeRecord] = []
     /// 1.93：最近一次自动重新登录的状态提示（空 = 没发生）
     @Published var reloginNote = ""
 
@@ -5098,6 +5338,13 @@ final class LLBStore: ObservableObject {
     private var lastLat: Double?
     private var lastLng: Double?
     private var lastLocT: Date?
+
+    /// 2.35：进行中充电的锚点（开始时刻 / 开始剩余度数 / 车机坐标），结束充电时用。
+    /// App 单实例，冷启动时若已在充电（prev == nil）不会记锚点 —— 与充电度数同样的已知限制。
+    private var chargeStartAt: Int64 = 0
+    private var chargeStartKwh: Double = 0
+    private var chargeStartLat: Double = 0
+    private var chargeStartLng: Double = 0
 
     init() {
         token = Store.shared.llbToken
@@ -5408,6 +5655,10 @@ final class LLBStore: ObservableObject {
         guard configured, !loading else { return }
         loading = true
         note = ""
+        // 2.33：读回能耗历史（冷启动 / 每次刷新都同步，供能耗页展示）
+        energyHistory = Store.shared.loadEnergyHistory()
+        // 2.35：读回充电记录
+        chargeRecords = Store.shared.loadChargeRecords()
         let tk = token
         LLBAPI.fetchStatus(token: tk) { [weak self] res in
             guard let self = self else { return }
@@ -5536,12 +5787,39 @@ final class LLBStore: ObservableObject {
         // 开始充电
         if now && prev == false {
             store.llbChargeMilestone = 0
+            // 2.33：记录充电开始时的剩余度数锚点，供「充入度数」估算
+            store.energyChargeStartKwh = st.remainingEnergy.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 2.35：记录本次充电锚点（开始时刻 + 车机坐标），结束充电时生成充电记录
+            chargeStartAt = Int64(Date().timeIntervalSince1970)
+            chargeStartKwh = Double(st.remainingEnergy.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            chargeStartLat = Double(st.lat.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            chargeStartLng = Double(st.lng.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             Notify.shared.chargeEvent(title: "开始充电",
                                       body: "当前电量 \(socLabel)，车辆已开始给动力电池充电")
             AutoEngine.shared.log("· 充电开始 · 电量 \(socLabel)")
         }
         // 结束 / 充满
         if !now && prev == true {
+            // 2.33：充入度数 = 结束读数 − 开始读数，累加进当日
+            let startS = store.energyChargeStartKwh
+            let endS = st.remainingEnergy.trimmingCharacters(in: .whitespacesAndNewlines)
+            var gained = 0.0
+            if let sv = Double(startS), let ev = Double(endS), ev > sv {
+                gained = ev - sv
+                if gained >= 0.01 && gained <= 100 {
+                    addChargedKwh(gained)
+                }
+            }
+            // 2.35：落盘一条充电记录（结束读数、充入度数、位置）
+            finishChargeRecord(startKwh: chargeStartKwh,
+                               endKwh: Double(endS) ?? 0,
+                               gained: gained,
+                               lat: chargeStartLat, lng: chargeStartLng)
+            chargeStartAt = 0
+            chargeStartKwh = 0
+            chargeStartLat = 0
+            chargeStartLng = 0
+            store.energyChargeStartKwh = ""
             let m = store.llbChargeMilestone
             if (soc ?? 0) >= 99 || m >= 100 {
                 Notify.shared.chargeEvent(title: "充电完成", body: "电量已充满（\(socLabel)）")
@@ -5577,6 +5855,141 @@ final class LLBStore: ObservableObject {
         if prevS != flag { store.llbLastCharging = flag }
     }
 
+    /// 2.33：把本次充入的度数累加进「当日充电度数」。跨天自动清零重计。
+    /// 只在充电结束（拔枪/充满）时调用，gained 单位 kWh。
+    private func addChargedKwh(_ gained: Double) {
+        let store = Store.shared
+        let day = Diary.ymd(Date())
+        if store.energyChargeDay != day {
+            store.energyChargeDay = day
+            store.energyChargeDayKwh = "0"
+        }
+        let cur = Double(store.energyChargeDayKwh) ?? 0
+        store.energyChargeDayKwh = String(format: "%.2f", cur + gained)
+        AutoEngine.shared.log(String(format: "· 充电度数 +%.2f 度（当日累计 %.2f 度）", gained, cur + gained))
+    }
+
+    /// 2.34：手动填写充电费用。累加进「当日充电费用」，跨天自动清零重计，cost 单位元。
+    func addChargedCost(_ cost: Double) {
+        let store = Store.shared
+        let day = Diary.ymd(Date())
+        if store.energyChargeDay != day {
+            store.energyChargeDay = day
+            store.energyChargeDayCost = "0"
+        }
+        let cur = Double(store.energyChargeDayCost) ?? 0
+        store.energyChargeDayCost = String(format: "%.2f", cur + cost)
+        // 立即归档到今天，让能耗统计页 / 汇总立刻可见
+        archiveTodayEnergy()
+        AutoEngine.shared.log(String(format: "· 充电费用 +%.2f 元（当日累计 %.2f 元）", cost, cur + cost))
+    }
+
+    // MARK: - 2.35 充电记录（每次充电一条）
+
+    /// 充电结束时落盘一条记录，并按车机坐标反查地名。
+    /// 只有真的采到「开始读数」时才有意义（chargeStartKwh > 0 或 startKwh 有值）。
+    private func finishChargeRecord(startKwh: Double, endKwh: Double, gained: Double,
+                                    lat: Double, lng: Double) {
+        guard chargeStartAt > 0 else { return }
+        let endAt = Int64(Date().timeIntervalSince1970)
+        // 2.37：按平均功率自动判快慢充（充入度数 ÷ 时长），阈值 20kW
+        let type = chargeType(byPowerOf: gained, from: chargeStartAt, to: endAt)
+        let rec = ChargeRecord(id: String(chargeStartAt),
+                               startAt: chargeStartAt,
+                               endAt: endAt,
+                               startKwh: startKwh,
+                               endKwh: endKwh,
+                               gainedKwh: gained,
+                               cost: 0,
+                               lat: lat, lng: lng,
+                               place: "",
+                               chargeType: type)
+        Store.shared.upsertChargeRecord(rec)
+        chargeRecords = Store.shared.loadChargeRecords()
+        AutoEngine.shared.log(String(format: "· 充电记录已存 · 充入 %.2f 度（%.2f→%.2f）· %@",
+                                     gained, startKwh, endKwh, type == 1 ? "快充" : "慢充"))
+        // 反查地名（有坐标才查）
+        resolveChargePlace(recordId: rec.id, lat: lat, lng: lng)
+    }
+
+    /// 2.37：按平均充电功率判快慢充（1=快充，0=慢充）。功率 = 度数 kWh / 时长小时。
+    /// 阈值 20kW：高于等于判快充。时长异常（<1分钟）时判慢充兜底。
+    private func chargeType(byPowerOf gained: Double, from startAt: Int64, to endAt: Int64) -> Int {
+        let sec = endAt - startAt
+        guard gained > 0, sec >= 60 else { return 0 }
+        let hours = Double(sec) / 3600.0
+        let kw = gained / hours
+        return kw >= 20.0 ? 1 : 0
+    }
+
+    /// 2.37：手动改某条充电记录的充电方式（0=慢充，1=快充）。
+    func setChargeType(recordId: String, type: Int) {
+        var list = Store.shared.loadChargeRecords()
+        if let i = list.firstIndex(where: { $0.id == recordId }) {
+            list[i].chargeType = (type == 1) ? 1 : 0
+            Store.shared.saveChargeRecords(list)
+            chargeRecords = list
+        }
+    }
+
+    /// 给某条充电记录反查地名并回填（高德 regeo，GCJ-02）。
+    private func resolveChargePlace(recordId: String, lat: Double, lng: Double) {
+        guard Geo.valid(lat, lng) else { return }
+        let key = Store.shared.amapKey
+        guard !key.isEmpty else { return }
+        let p = MapGeo.display(lat: lat, lng: lng)
+        let url = "https://restapi.amap.com/v3/geocode/regeo?key=\(key)"
+            + "&location=\(String(format: "%.6f,%.6f", p.longitude, p.latitude))"
+            + "&extensions=base&radius=200&output=json"
+        guard let u = URL(string: url) else { return }
+        URLSession.shared.dataTask(with: u) { [weak self] data, _, _ in
+            guard let self = self, let data = data,
+                  let any = try? JSONSerialization.jsonObject(with: data),
+                  let obj = any as? [String: Any],
+                  let re = obj["regeocode"] as? [String: Any],
+                  let addr = (re["formatted_address"] as? String), !addr.isEmpty else { return }
+            DispatchQueue.main.async {
+                var list = Store.shared.loadChargeRecords()
+                if let i = list.firstIndex(where: { $0.id == recordId }) {
+                    list[i].place = addr
+                    Store.shared.saveChargeRecords(list)
+                    self.chargeRecords = list
+                }
+            }
+        }.resume()
+    }
+
+    /// 2.35：给某条充电记录填 / 改费用（按次）。
+    func setChargeCost(recordId: String, cost: Double) {
+        var list = Store.shared.loadChargeRecords()
+        if let i = list.firstIndex(where: { $0.id == recordId }) {
+            list[i].cost = max(0, cost)
+            Store.shared.saveChargeRecords(list)
+            chargeRecords = list
+            AutoEngine.shared.log(String(format: "· 充电记录费用 ¥%.2f", max(0, cost)))
+        }
+    }
+
+    /// 2.36：手动补录一次充电（冷启动没采到读数时的兜底）。
+    /// 用户填日期、充入度数、费用（可选）、位置（可选）、充电方式，落盘一条记录进充电记录列表。
+    func addChargeRecord(startAt: Int64, gainedKwh: Double, cost: Double,
+                         lat: Double, lng: Double, place: String, chargeType: Int = 0) {
+        guard gainedKwh > 0 else { return }
+        let rec = ChargeRecord(id: String(startAt),
+                               startAt: startAt,
+                               endAt: startAt,   // 补录没有精确结束时间，用开始时间占位
+                               startKwh: 0,
+                               endKwh: gainedKwh, // 让 kwh 兜底能取到值
+                               gainedKwh: gainedKwh,
+                               cost: max(0, cost),
+                               lat: lat, lng: lng,
+                               place: place,
+                               chargeType: chargeType)
+        Store.shared.upsertChargeRecord(rec)
+        chargeRecords = Store.shared.loadChargeRecords()
+        AutoEngine.shared.log(String(format: "· 补录充电 %.2f 度 ¥%.2f", gainedKwh, max(0, cost)))
+    }
+
     /// 1.93：昨日行驶里程 + 总里程写进使用日记（每天一条，走 AutoEngine.log 落盘）
     private func handleMileageDiary(_ st: LLBStatus) {
         let store = Store.shared
@@ -5593,6 +6006,7 @@ final class LLBStore: ObservableObject {
 
     /// 1.93：今日能耗统计 —— 用「总里程增量」对「剩余电量度数（kWh）降幅」算，
     /// 剩余度数每 0.1 度一档、总里程整数公里，短途需要累计到 1 km 才显示百公里电耗。
+    /// 2.33：每日结果归档进 `energyHistory`（永久保留），充电度数另由 handleCharging 估算累加。
     private func handleEnergy(_ st: LLBStatus) {
         let store = Store.shared
         let day = Diary.ymd(Date())
@@ -5633,6 +6047,23 @@ final class LLBStore: ObservableObject {
         } else {
             ecoText = ""
         }
+        // 2.33：归档今天（里程/耗电/充电/费用）到历史。充电度数取当日已累计值。
+        archiveTodayEnergy()
+    }
+
+    /// 2.33/2.34：把「今天」的能耗结果写进历史（按日期去重，永久保留）。
+    /// 里程/耗电取当日累计的 ecoKm / ecoKwh，充电度数取 energyChargeDayKwh，
+    /// 充电费用取 energyChargeDayCost（手动填写累加）。
+    private func archiveTodayEnergy() {
+        let store = Store.shared
+        let day = Diary.ymd(Date())
+        let km = Double(store.llbEcoKm) ?? 0
+        let used = Double(store.llbEcoKwh) ?? 0
+        let charged = Double(store.energyChargeDayKwh) ?? 0
+        let cost = Double(store.energyChargeDayCost) ?? 0
+        let rec = EnergyDay(day: day, km: km, usedKwh: used, chargedKwh: charged, chargedCost: cost)
+        store.upsertEnergyDay(rec)
+        energyHistory = store.loadEnergyHistory()
     }
 
     /// 1.93：车速估算 —— 接口没有车速字段，用相邻两帧车机 GPS 位移 ÷ 采集时间差。
@@ -6722,7 +7153,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2310d"
+    static let buildTag = "b23111"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -7947,7 +8378,7 @@ final class AutoEngine: NSObject, ObservableObject {
                         // 以前到这一步就报「启动成功」，可车机压根没动 —— 空 body
                         // 就是这样：回包漂亮、车不动。所以现在必须再看 vst。
                         self.log("· 已受理（" + (r.code.isEmpty ? "S" : r.code) + "），等车机执行…")
-                        self.noteEngineResult(start ? "指令已下发，等车机启动…" : "指令已下发，等车机熄火…")
+                        self.noteEngineResult(start ? "已下发，等启动…" : "已下发，等熄火…")
                         self.confirmEngine(start: start, left: 11)
                     }
                 } catch {
@@ -11610,6 +12041,8 @@ struct MainView: View {
     @State private var showMapPage = false
     /// 1.84：车辆信息与预约充电弹层（菱菱邦 / 52Car 渠道）
     @State private var showLLB = false
+    /// 2.33：能耗统计弹层
+    @State private var showEnergy = false
     /// 1.65：主界面下拉刷新
     @State private var pullBase: CGFloat? = nil
     @State private var pullY: CGFloat = 0
@@ -12140,6 +12573,9 @@ struct MainView: View {
             .sheet(isPresented: $showSettings) {
                 SettingsView().environmentObject(e)
             }
+            .sheet(isPresented: $showEnergy) {
+                EnergyView().environmentObject(llb).appTheme()
+            }
         }
         .navigationViewStyle(.stack)
         .fullScreenCover(isPresented: $showMapPage) {
@@ -12425,8 +12861,14 @@ struct MainView: View {
                        icon: e.running ? "bolt.circle.fill" : "bolt.circle",
                        isOn: Binding(get: { e.running },
                                      set: { on in if on { e.start() } else { e.stop() } }))
-            miniStatus(title: e.running ? "已开启" : "已关闭",
-                       on: e.running)
+            // 2.33：把原来的「已开启/已关闭」状态格换成「能耗统计」入口。
+            //   自动模式的开关状态已由 miniToggle 变色体现（开启时图标变蓝、文字变亮）。
+            miniButton(title: "能耗统计",
+                       icon: "chart.bar.fill",
+                       enabled: true,
+                       iconSize: 20) {
+                showEnergy = true
+            }
         }
         .padding(.horizontal, 10)
         .padding(.top, 2)
@@ -12491,23 +12933,6 @@ struct MainView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
-    }
-
-    // 2.22：迷你状态文字（紧跟自动开锁开关，显示「已开启/已关闭」）。
-    private func miniStatus(title: String, on: Bool) -> some View {
-        VStack(spacing: 7) {
-            Circle()
-                .fill(on ? UI.ok : UI.dim.opacity(0.3))
-                .frame(width: 9, height: 9)
-                .frame(height: 24)
-            Text(title)
-                .font(.system(size: 12.5))
-                .tracking(0.2)
-                .foregroundColor(on ? UI.ok : UI.dim.opacity(0.35))
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.vertical, 12)
-        .contentShape(Rectangle())
     }
 
     // MARK: 1.84 车辆信息（菱菱邦 / 52Car 渠道）
@@ -18539,6 +18964,748 @@ struct DiaryShareSheet: UIViewControllerRepresentable {
     }
 
     func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
+}
+
+
+// ==========================================================================
+//  SXKC/UI/EnergyView.swift  ——  能耗统计页
+// ==========================================================================
+
+/// 2.33：能耗统计页。2.34 起新增充电费用（手动填写）与周/月/年汇总。
+///
+/// 展示每日能耗（行驶里程 / 耗电 / 充电度数 / 充电费用 / 百公里电耗），支持历史多日。
+/// 数据来源：
+/// - 里程：总里程增量（LLBStatus.mileage）
+/// - 耗电：剩余电量度数降幅（LLBStatus.remainingEnergy）
+/// - 充电度数：插枪时读数 − 拔枪/充满时读数（handleCharging 估算）
+/// - 充电费用：手动填写累加（addChargedCost）
+/// - 历史：永久保留在 UserDefaults（Store.energyHistory）
+struct EnergyView: View {
+    @EnvironmentObject var llb: LLBStore
+
+    /// 手动填写费用弹层
+    @State private var showCostInput = false
+    @State private var costInput = ""
+    /// 汇总区间：周 / 月 / 年 / 全部
+    @State private var span: Span = .week
+    /// 2.35：正在查看详情的充电记录
+    @State private var selectedRecord: ChargeRecord?
+    /// 2.35：详情页里填该条记录费用的输入
+    @State private var recordCostInput = ""
+    /// 2.36：补录充电的弹层与输入
+    @State private var showManualRecord = false
+    @State private var manualDate = Date()
+    @State private var manualKwh = ""
+    @State private var manualCost = ""
+
+    enum Span: String, CaseIterable, Identifiable {
+        case week = "本周"
+        case month = "本月"
+        case year = "今年"
+        case all = "全部"
+        var id: String { rawValue }
+    }
+
+    /// 历史记录（升序，含今日）
+    private var history: [EnergyDay] {
+        return llb.energyHistory
+    }
+
+    /// 今日记录（没有则返回空记录占位）
+    private var today: EnergyDay? {
+        let d = Diary.ymd(Date())
+        return history.first { $0.day == d }
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    todayBlock
+                    Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 18)
+                    summaryBlock
+                    Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 18)
+                    chargeRecordsBlock
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 30)
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("能耗统计")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("关闭") { dismiss() }
+                        .font(.system(size: 14))
+                        .foregroundColor(UI.accent)
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .alert("填写充电费用", isPresented: $showCostInput) {
+            TextField("本次充电花了多少钱（元）", text: $costInput)
+                .keyboardType(.decimalPad)
+            Button("记入", action: commitCost)
+            Button("取消", role: .cancel) { costInput = "" }
+        } message: {
+            Text("费用会累加进「今天」的充电费用，跨天自动清零。填错请直接再填一次负数金额即可扣减。")
+        }
+        .sheet(item: $selectedRecord) { rec in
+            ChargeRecordDetailView(record: rec, llb: llb)
+        }
+        .sheet(isPresented: $showManualRecord) {
+            ManualRecordSheet(llb: llb)
+        }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+
+    private func openManualRecord() {
+        manualDate = Date()
+        manualKwh = ""
+        manualCost = ""
+        showManualRecord = true
+    }
+
+    private func commitCost() {
+        let v = Double(costInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        costInput = ""
+        if v != 0 {
+            llb.addChargedCost(v)
+        }
+    }
+
+    // MARK: 今日
+
+    private var todayBlock: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 6) {
+                Text("今日")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(UI.text)
+                Text(Diary.ymd(Date()))
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.dim)
+                Spacer()
+                Button(action: { costInput = ""; showCostInput = true }) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "yensign.circle.fill")
+                            .font(.system(size: 14))
+                        Text("记充电费")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .foregroundColor(UI.accent)
+                }
+            }
+
+            // 五格指标（2 行）
+            HStack(spacing: 10) {
+                energyCell(title: "行驶里程", value: todayKm, unit: "km", color: UI.accent)
+                energyCell(title: "耗电", value: todayUsed, unit: "度", color: UI.warn)
+            }
+            HStack(spacing: 10) {
+                energyCell(title: "充电", value: todayCharged, unit: "度", color: UI.ok)
+                energyCell(title: "充电费用", value: todayCost, unit: "元", color: UI.orange)
+            }
+            HStack(spacing: 10) {
+                energyCell(title: "百公里电耗", value: todayPer100, unit: "度", color: UI.orange)
+                energyCell(title: "每公里花费", value: todayPerKm, unit: "元", color: UI.accent)
+            }
+        }
+    }
+
+    private var todayKm: String {
+        guard let t = today, t.km > 0 else { return "—" }
+        return String(format: "%.1f", t.km)
+    }
+    private var todayUsed: String {
+        guard let t = today, t.usedKwh > 0 else { return "—" }
+        return String(format: "%.2f", t.usedKwh)
+    }
+    private var todayCharged: String {
+        guard let t = today, t.chargedKwh > 0 else { return "—" }
+        return String(format: "%.2f", t.chargedKwh)
+    }
+    private var todayCost: String {
+        guard let t = today, t.chargedCost > 0 else { return "—" }
+        return String(format: "%.2f", t.chargedCost)
+    }
+    private var todayPer100: String {
+        guard let t = today, let p = t.per100km else { return "—" }
+        return String(format: "%.1f", p)
+    }
+    /// 每公里花费 = 当日费用 ÷ 当日里程
+    private var todayPerKm: String {
+        guard let t = today, t.km > 0, t.chargedCost > 0 else { return "—" }
+        return String(format: "%.2f", t.chargedCost / t.km)
+    }
+
+    private func energyCell(title: String, value: String, unit: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundColor(UI.dim)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.system(size: 24, weight: .semibold, design: .rounded))
+                    .foregroundColor(value == "—" ? UI.dim : color)
+                    .minimumScaleFactor(0.6)
+                    .lineLimit(1)
+                Text(unit)
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.dim)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(UI.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(UI.line, lineWidth: 1)
+        )
+    }
+
+    // MARK: 汇总（周 / 月 / 年）
+
+    private var summaryBlock: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                Text("汇总")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(UI.text)
+                Spacer()
+                Picker("区间", selection: $span) {
+                    ForEach(Span.allCases) { s in
+                        Text(s.rawValue).tag(s)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 230)
+            }
+
+            let days = filteredDays
+            let cost = days.reduce(0) { $0 + $1.chargedCost }
+            let charged = days.reduce(0) { $0 + $1.chargedKwh }
+            let used = days.reduce(0) { $0 + $1.usedKwh }
+            let km = days.reduce(0) { $0 + $1.km }
+
+            HStack(spacing: 10) {
+                summaryCell(title: "充电费用", value: cost > 0 ? String(format: "%.2f", cost) : "—", unit: "元", color: UI.orange)
+                summaryCell(title: "充电度数", value: charged > 0 ? String(format: "%.2f", charged) : "—", unit: "度", color: UI.ok)
+            }
+            HStack(spacing: 10) {
+                summaryCell(title: "行驶里程", value: km > 0 ? String(format: "%.1f", km) : "—", unit: "km", color: UI.accent)
+                summaryCell(title: "耗电", value: used > 0 ? String(format: "%.2f", used) : "—", unit: "度", color: UI.warn)
+            }
+        }
+    }
+
+    private func summaryCell(title: String, value: String, unit: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(.system(size: 12))
+                .foregroundColor(UI.dim)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.system(size: 22, weight: .semibold, design: .rounded))
+                    .foregroundColor(value == "—" ? UI.dim : color)
+                    .minimumScaleFactor(0.6)
+                    .lineLimit(1)
+                Text(unit)
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.dim)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(UI.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(UI.line, lineWidth: 1)
+        )
+    }
+
+    /// 按当前汇总区间筛出记录（含今日）
+    private var filteredDays: [EnergyDay] {
+        let now = Date()
+        let cal = Calendar(identifier: .gregorian)
+        let todayKey = Diary.ymd(now)
+        switch span {
+        case .week:
+            let wd = cal.component(.weekday, from: now)
+            let offset = (wd + 5) % 7   // 周一 = 0
+            // 精确到「本周一到今天」
+            var start = now
+            if let s = cal.date(byAdding: .day, value: -offset, to: now) {
+                start = s
+            }
+            let startKey = Diary.ymd(start)
+            return history.filter { $0.day >= startKey && $0.day <= todayKey }
+        case .month:
+            let comps = cal.dateComponents([.year, .month], from: now)
+            let prefix = String(format: "%04d-%02d", comps.year ?? 2000, comps.month ?? 1)
+            return history.filter { $0.day.hasPrefix(prefix) }
+        case .year:
+            let prefix = String(format: "%04d", cal.component(.year, from: now))
+            return history.filter { $0.day.hasPrefix(prefix) }
+        case .all:
+            return history
+        }
+    }
+
+    // MARK: 充电记录（每次充电一条）
+
+    private var chargeRecordsBlock: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text("充电记录")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(UI.text)
+                Text("每次充电")
+                    .font(.system(size: 11))
+                    .foregroundColor(UI.dim)
+                Spacer()
+                Button(action: { openManualRecord() }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus.circle.fill")
+                            .font(.system(size: 14))
+                        Text("补录")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .foregroundColor(UI.accent)
+                }
+            }
+
+            if llb.chargeRecords.isEmpty {
+                Text("还没有充电记录。每次充电结束时，这里会自动记下时间、充入度数和充电位置；漏记的可以点右上角「补录」手动加一条。")
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.dim)
+                    .lineSpacing(3)
+                    .padding(.vertical, 10)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(llb.chargeRecords.reversed()) { rec in
+                        Button(action: { selectedRecord = rec }) {
+                            chargeRecordRow(rec)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .background(UI.card)
+                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .stroke(UI.line, lineWidth: 1)
+                )
+            }
+        }
+    }
+
+    private func chargeRecordRow(_ rec: ChargeRecord) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(recordTitle(rec))
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(UI.text)
+                        // 2.37：快/慢充小标签（挪到左侧，与标题并排）
+                        Text(rec.chargeTypeText)
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(rec.chargeType == 1 ? UI.orange : UI.accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background((rec.chargeType == 1 ? UI.orange : UI.accent).opacity(0.12))
+                            .clipShape(Capsule())
+                    }
+                    Text(recordSubtitle(rec))
+                        .font(.system(size: 11))
+                        .foregroundColor(UI.dim)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                if rec.cost > 0 {
+                    Text(String(format: "¥%.2f", rec.cost))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(UI.orange)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(UI.dim)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            if rec.id != llb.chargeRecords.first?.id {
+                Rectangle().fill(UI.line).frame(height: 1).padding(.leading, 14)
+            }
+        }
+    }
+
+    /// 标题：MM-dd HH:mm 起
+    private func recordTitle(_ rec: ChargeRecord) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(rec.startAt)))
+    }
+
+    /// 副标题：充 X 度 · 位置（无位置时只留度数说明）
+    private func recordSubtitle(_ rec: ChargeRecord) -> String {
+        var parts: [String] = []
+        if rec.startKwh > 0 { parts.append(String(format: "%.1f→%.1f 度", rec.startKwh, rec.endKwh)) }
+        if !rec.place.isEmpty { parts.append(rec.place) }
+        if parts.isEmpty { return "充入 \(String(format: "%.1f", rec.kwh)) 度" }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// 2.35：单条充电记录详情页。
+/// 展示起止时间、起止度数、充入度数、费用、充电位置；费用可手动填 / 改。
+struct ChargeRecordDetailView: View {
+    let record: ChargeRecord
+    @ObservedObject var llb: LLBStore
+
+    @State private var costInput = ""
+    @State private var showCost = false
+    /// 2.35：点小地图弹全屏地图
+    @State private var showMap = false
+
+    /// 实时取最新记录（费用改后立刻刷新显示）
+    private var latest: ChargeRecord {
+        return llb.chargeRecords.first(where: { $0.id == record.id }) ?? record
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    // 头部：充入度数
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("充入电量")
+                            .font(.system(size: 12))
+                            .foregroundColor(UI.dim)
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text(String(format: "%.2f", latest.kwh))
+                                .font(.system(size: 34, weight: .semibold, design: .rounded))
+                                .foregroundColor(UI.ok)
+                            Text("度")
+                                .font(.system(size: 13))
+                                .foregroundColor(UI.dim)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                    .background(UI.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(UI.line, lineWidth: 1))
+
+                    Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 18)
+
+                    // 明细行
+                    detailRow("开始充电", fmtClock(latest.startAt))
+                    detailRow("结束充电", latest.endAt > 0 ? fmtClock(latest.endAt) : "—")
+                    detailRow("充电耗时", latest.durationText)
+                    detailRow("开始电量", latest.startKwh > 0 ? String(format: "%.2f 度", latest.startKwh) : "—")
+                    detailRow("结束电量", latest.endKwh > 0 ? String(format: "%.2f 度", latest.endKwh) : "—")
+                    detailRow("充电费用", latest.cost > 0 ? String(format: "¥%.2f", latest.cost) : "未填")
+                    if let ppk = latest.pricePerKwh {
+                        detailRow("本次单价", String(format: "¥%.3f / 度", ppk))
+                    }
+                    detailRow("充电位置", latest.place.isEmpty ? "未获取" : latest.place)
+
+                    // 2.37：充电方式（快充/慢充切换）
+                    chargeTypeRow
+
+                    // 2.35：充电位置小地图（有坐标才显示），点一下弹全屏地图
+                    if Geo.valid(latest.lat, latest.lng) {
+                        Button(action: { showMap = true }) {
+                            MiniMapView(lat: latest.lat, lng: latest.lng, title: latest.place.isEmpty ? "充电位置" : latest.place)
+                                .frame(height: 140)
+                                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                        .stroke(UI.line, lineWidth: 1)
+                                )
+                                .overlay(alignment: .bottomTrailing) {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "map.fill")
+                                            .font(.system(size: 11))
+                                        Text("看地图")
+                                            .font(.system(size: 11, weight: .medium))
+                                    }
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(Color.black.opacity(0.55))
+                                    .clipShape(Capsule())
+                                    .padding(8)
+                                }
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.vertical, 8)
+                    }
+
+                    Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 18)
+
+                    // 费用操作
+                    Button(action: { costInput = String(format: "%.2f", latest.cost); showCost = true }) {
+                        HStack {
+                            Image(systemName: "yensign.circle.fill")
+                            Text(latest.cost > 0 ? "修改费用" : "填写费用")
+                                .font(.system(size: 15, weight: .medium))
+                            Spacer()
+                        }
+                        .foregroundColor(UI.accent)
+                        .padding(16)
+                        .frame(maxWidth: .infinity)
+                        .background(UI.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(UI.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.bottom, 30)
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("充电记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("关闭") { dismiss() }
+                        .font(.system(size: 14))
+                        .foregroundColor(UI.accent)
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+        .alert("填写充电费用", isPresented: $showCost) {
+            TextField("本次充电花了多少钱（元）", text: $costInput)
+                .keyboardType(.decimalPad)
+            Button("保存") { commit() }
+            Button("取消", role: .cancel) {}
+        }
+        .fullScreenCover(isPresented: $showMap) {
+            ChargeLocationMapView(lat: latest.lat, lng: latest.lng, place: latest.place)
+        }
+    }
+
+    @Environment(\.dismiss) private var dismiss
+
+    private func commit() {
+        let v = Double(costInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        if v >= 0 {
+            llb.setChargeCost(recordId: record.id, cost: v)
+        }
+    }
+
+    /// 2.37：充电方式切换行（快充 / 慢充）
+    private var chargeTypeRow: some View {
+        HStack {
+            Text("充电方式")
+                .font(.system(size: 14))
+                .foregroundColor(UI.dim)
+            Spacer()
+            Picker("", selection: Binding(
+                get: { latest.chargeType },
+                set: { llb.setChargeType(recordId: latest.id, type: $0) }
+            )) {
+                Text("慢充").tag(0)
+                Text("快充").tag(1)
+            }
+            .pickerStyle(.segmented)
+            .frame(width: 140)
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func detailRow(_ label: String, _ value: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 14))
+                .foregroundColor(UI.dim)
+            Spacer()
+            Text(value)
+                .font(.system(size: 14, weight: .medium))
+                .foregroundColor(UI.text)
+                .multilineTextAlignment(.trailing)
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func fmtClock(_ sec: Int64) -> String {
+        guard sec > 0 else { return "—" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(sec)))
+    }
+}
+
+/// 2.35：单点可交互地图（可缩放/拖动，只放一个充电位置点）。
+struct ChargeLocationMap: UIViewRepresentable {
+    let lat: Double
+    let lng: Double
+    let title: String
+
+    func makeUIView(context: Context) -> MKMapView {
+        let mv = MKMapView()
+        mv.isZoomEnabled = true
+        mv.isScrollEnabled = true
+        mv.isRotateEnabled = false
+        mv.isPitchEnabled = false
+        mv.showsCompass = true
+        mv.showsUserLocation = false
+        mv.pointOfInterestFilter = .includingAll
+        return mv
+    }
+
+    func updateUIView(_ mv: MKMapView, context: Context) {
+        // 只加一次注解，避免反复重设视野（用户拖走后不被拽回）
+        if mv.annotations.isEmpty {
+            let p = MapGeo.display(lat: lat, lng: lng)
+            let c = CLLocationCoordinate2D(latitude: p.latitude, longitude: p.longitude)
+            let a = MKPointAnnotation()
+            a.coordinate = c
+            a.title = title
+            mv.addAnnotation(a)
+            mv.setRegion(MKCoordinateRegion(center: c,
+                                            latitudinalMeters: 400,
+                                            longitudinalMeters: 400),
+                         animated: false)
+        }
+    }
+}
+
+/// 2.35：充电位置全屏地图页。标题栏显示地名，点「关闭」返回。
+struct ChargeLocationMapView: View {
+    let lat: Double
+    let lng: Double
+    let place: String
+
+    var body: some View {
+        NavigationView {
+            ChargeLocationMap(lat: lat, lng: lng, title: place.isEmpty ? "充电位置" : place)
+                .ignoresSafeArea()
+                .navigationTitle(place.isEmpty ? "充电位置" : place)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button("关闭") { dismiss() }
+                            .font(.system(size: 14))
+                            .foregroundColor(UI.accent)
+                    }
+                }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    @Environment(\.dismiss) private var dismiss
+}
+
+/// 2.36：手动补录一次充电（冷启动漏记时的兜底）。
+/// 填日期、充入度数（必填）、费用（可选），落盘成一条充电记录。
+struct ManualRecordSheet: View {
+    @ObservedObject var llb: LLBStore
+
+    @State private var date = Date()
+    @State private var kwh = ""
+    @State private var cost = ""
+    /// 2.37：补录时的充电方式（0=慢充，1=快充）
+    @State private var chargeType = 0
+
+    var body: some View {
+        NavigationView {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // 日期
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("充电日期")
+                            .font(.system(size: 13))
+                            .foregroundColor(UI.dim)
+                        DatePicker("", selection: $date, displayedComponents: [.date, .hourAndMinute])
+                            .labelsHidden()
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+
+                    // 充入度数
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("充入度数（度）")
+                            .font(.system(size: 13))
+                            .foregroundColor(UI.dim)
+                        TextField("例如 18.4", text: $kwh)
+                            .keyboardType(.decimalPad)
+                            .padding(12)
+                            .background(UI.card)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UI.line, lineWidth: 1))
+                    }
+
+                    // 费用
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("充电费用（元，可选）")
+                            .font(.system(size: 13))
+                            .foregroundColor(UI.dim)
+                        TextField("例如 25.30", text: $cost)
+                            .keyboardType(.decimalPad)
+                            .padding(12)
+                            .background(UI.card)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UI.line, lineWidth: 1))
+                    }
+
+                    // 充电方式
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("充电方式")
+                            .font(.system(size: 13))
+                            .foregroundColor(UI.dim)
+                        Picker("", selection: $chargeType) {
+                            Text("慢充").tag(0)
+                            Text("快充").tag(1)
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    // 提示：填了费用会自动算单价
+                    if let k = Double(kwh), k > 0, let c = Double(cost), c > 0 {
+                        Text(String(format: "本次单价 ¥%.3f / 度", c / k))
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(UI.accent)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("补录充电")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button("取消") { dismiss() }
+                        .font(.system(size: 14))
+                        .foregroundColor(UI.dim)
+                }
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("保存") { commit() }
+                        .font(.system(size: 14, weight: .medium))
+                        .foregroundColor(UI.accent)
+                }
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    @Environment(\.dismiss) private var dismiss
+
+    private func commit() {
+        guard let k = Double(kwh.trimmingCharacters(in: .whitespacesAndNewlines)), k > 0 else { return }
+        let c = Double(cost.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let ts = Int64(date.timeIntervalSince1970)
+        llb.addChargeRecord(startAt: ts, gainedKwh: k, cost: c, lat: 0, lng: 0, place: "", chargeType: chargeType)
+        dismiss()
+    }
 }
 
 
