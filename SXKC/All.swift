@@ -15934,10 +15934,14 @@ final class TrackStore {
         km = km / 1000.0
         t.km = km
         t.movingSec = Int64(movingSec)
+        // 2.45：均速统一用「距离 ÷ 移动时长」一个口径，不再用 sumV/nV 兜底。
+        // 否则短行程会走「平均所有点速度(含漂移)」分支，出现均速 > 最高速的荒谬结果。
         if movingSec >= 30 {
             t.avgKph = km / (movingSec / 3600.0)
-        } else if nV > 0 {
-            t.avgKph = sumV / Double(nV)
+        } else {
+            // 移动时长太短(<30s)算不出可信均速：置 0，交给展示层显示「--」，
+            // 绝不让均速超过最高速。
+            t.avgKph = 0
         }
         t.maxKph = maxV
     }
@@ -18035,12 +18039,12 @@ struct HistoryPage: View {
                         .foregroundColor(UI.dim)
                 }
 
-                // 第二行：四项小结（里程走 B 里程表、给不出逐条就「—」，其余是回放属性）
+                // 第二行：四项小结（里程/时长/平均/最高，照原版带文字标签）
                 HStack(spacing: 0) {
                     statCell("flag.fill", tripKmText(t), UI.text)
                     statCell("clock", tripDurText(t), UI.text)
-                    statCell("speedometer", tripAvgText(t), UI.text)
-                    statCell("exclamationmark.circle.fill", tripMaxText(t), UI.bad)
+                    statCell("speedometer", tripAvgText(t), UI.text, tag: "平均")
+                    statCell("exclamationmark.circle.fill", tripMaxText(t), UI.bad, tag: "最高")
                 }
 
                 Rectangle().fill(UI.line).frame(height: 1)
@@ -18059,13 +18063,18 @@ struct HistoryPage: View {
         .buttonStyle(PlainButtonStyle())
     }
 
-    private func statCell(_ icon: String, _ text: String, _ color: Color) -> some View {
-        HStack(spacing: 4) {
+    private func statCell(_ icon: String, _ text: String, _ color: Color, tag: String? = nil) -> some View {
+        HStack(spacing: 3) {
             Image(systemName: icon)
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundColor(color)
+            if let tag = tag {
+                Text(tag)
+                    .font(.system(size: 10))
+                    .foregroundColor(UI.dim)
+            }
             Text(text)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
                 .foregroundColor(color)
                 .lineLimit(1)
                 .minimumScaleFactor(0.7)
@@ -18278,9 +18287,11 @@ struct HistoryPage: View {
     }
 
     private func tripKmText(_ t: TrackStore.Trip) -> String {
-        // 2.44：里程数字走 B 账号里程表。B 只给「昨天整天」一个值，
-        // 逐条行程给不出权威里程 → 显示「—」（路线仍可点开回放）。
-        return "—"
+        // 2.45：恢复 A 轨迹累加里程（有数字，不再全「—」）。
+        // 这是 GPS 轨迹长度估算值，会和车机里程表有 ±10~30% 漂移，
+        // 所以用「轨迹」图标 + 弱化语义，不与里程表口径混淆。
+        guard t.km > 0.01 else { return "—" }
+        return String(format: "%.1fKM", t.km)
     }
 
     /// 日期页签上的「当天里程」。里程统一看 B 账号（菱菱邦）里程表：
@@ -18362,7 +18373,7 @@ struct HistoryPage: View {
     }
 
     private var kphText: String {
-        return String(format: "%.0f km/h", curPt?.kph ?? 0)
+        return String(format: "%.0f KM/H", curPt?.kph ?? 0)
     }
 
     // MARK: 点开 / 返回
