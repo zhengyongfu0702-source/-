@@ -7153,7 +7153,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b23115"
+    static let buildTag = "b23116"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -8344,7 +8344,7 @@ final class AutoEngine: NSObject, ObservableObject {
         // 而不是「偷偷发一条」—— 那正是用户选纯蓝牙时要避开的东西。
         if store.chMode == Logic.MODE_BLE {
             log("· 仅蓝牙模式：\(start ? "一键启动" : "熄火")只能走网络，已禁用")
-            noteEngineResult("仅蓝牙模式不支持\(start ? "启动" : "熄火")")
+            noteEngineResult("✗ 仅蓝牙模式不支持\(start ? "启动" : "熄火")")
             return
         }
         guard !acting else {
@@ -8360,7 +8360,7 @@ final class AutoEngine: NSObject, ObservableObject {
                 self.acting = false
                 self.engineBusy = ""
                 self.log("✗ 无有效会话，网络通道不可用")
-                self.noteEngineResult("未登录")
+                self.noteEngineResult("✗ 未登录")
                 return
             }
             DispatchQueue.global(qos: .userInitiated).async {
@@ -8371,7 +8371,7 @@ final class AutoEngine: NSObject, ObservableObject {
                             self.acting = false
                             self.engineBusy = ""
                             self.log("✗ \(start ? "启动" : "熄火")失败 \(r.code) \(r.msg)")
-                            self.noteEngineResult("\(start ? "启动" : "熄火")失败 \(r.code)")
+                            self.noteEngineResult("✗ \(start ? "启动" : "熄火")失败 \(r.code)")
                             return
                         }
                         // 1.46：`status=S / 操作成功` 只是「服务端受理了」。
@@ -8386,7 +8386,7 @@ final class AutoEngine: NSObject, ObservableObject {
                         self.acting = false
                         self.engineBusy = ""
                         self.log("✗ 网络异常 \(error.localizedDescription)")
-                        self.noteEngineResult("网络异常")
+                        self.noteEngineResult("✗ 网络异常")
                     }
                 }
             }
@@ -8531,7 +8531,7 @@ final class AutoEngine: NSObject, ObservableObject {
             if self.armedKnown, self.armed == !want {
                 self.log("· 重试前发现已经是「\(want ? "已解锁" : "已锁车")」→ 不再下发")
                 self.busy38Retries = 0
-                self.lastResult = "已经\(want ? "解锁" : "锁车")"
+                self.lastResult = "✓ 已经\(want ? "解锁" : "锁车")"
                 Haptic.ok()
                 return
             }
@@ -8661,7 +8661,7 @@ final class AutoEngine: NSObject, ObservableObject {
             let dt = now - cmdAt
             if cmdAt > 0 && dt >= 0 && dt < 5000 {
                 log("· 手动\(name)：\(dt)ms 前刚成功执行过一次 → 已是目标状态，不重复下发")
-                lastResult = "已经\(unlock ? "解锁" : "锁车")"
+                lastResult = "✓ 已经\(unlock ? "解锁" : "锁车")"
                 // 1.74/1.75：这一段只在非行驶态进入，不能动 driveUnlocked
                 // （停车时的开锁不代表行驶中也未锁）
                 Haptic.ok()
@@ -9068,11 +9068,11 @@ final class AutoEngine: NSObject, ObservableObject {
             if raceUnlock {
                 Stats.unlockResult(ch: 0, ms: ms, ok: false, raced: true)
                 Stats.noteFail("两路都失败（\(msg)）")
-                lastResult = "开锁失败"
+                lastResult = "✗ 开锁失败"
             } else {
                 Stats.lockResult(ok: false)
                 Stats.noteFail("两路都失败（\(msg)）")
-                lastResult = "锁车失败"
+                lastResult = "✗ 锁车失败"
                 if raceAuto {
                     noteLockFailed("竞速两条通道都失败")
                 } else {
@@ -9132,7 +9132,7 @@ final class AutoEngine: NSObject, ObservableObject {
             }
             Stats.unlockResult(ch: ch, ms: ms, ok: true, raced: true)
             if store.notifyEnabled { Notify.shared.unlockTick() }
-            lastResult = "开锁成功"
+            lastResult = "✓ 开锁成功"
         } else {
             lastLockAt = now
             st.visited = false
@@ -9176,7 +9176,7 @@ final class AutoEngine: NSObject, ObservableObject {
                 Notify.shared.autoLocked(distText: d)
                 log("· 已发通知：已自动锁车" + (d.isEmpty ? "" : " · \(d)"))
             }
-            lastResult = "锁车成功"
+            lastResult = "✓ 锁车成功"
         }
         statsText = Stats.summary()
         // 9 秒后回查一次，确认车机真的锁上了。
@@ -9327,7 +9327,7 @@ final class AutoEngine: NSObject, ObservableObject {
             Haptic.fail()
             self.log("✗ 网络\(unlock ? "开锁" : "锁车") \(Int(self.netWaitMaxS)) 秒仍无回执 → 这一笔先收尾（迟到结果不再采纳）")
             Stats.noteFail("网络 \(Int(self.netWaitMaxS))s 无回执")
-            self.lastResult = "网络无回执"
+            self.lastResult = "✗ 网络无回执"
             self.afterNetFail(unlock: unlock, why: "网络超时")
         }
         ensureSession { ok in
@@ -9338,7 +9338,7 @@ final class AutoEngine: NSObject, ObservableObject {
                 self.clearManualDedupe()
                 Haptic.fail()
                 self.log("✗ 无有效会话，网络通道不可用")
-                self.lastResult = "未登录"
+                self.lastResult = "✗ 未登录"
                 self.afterNetFail(unlock: unlock, why: "无有效会话")
                 return
             }
@@ -9357,7 +9357,7 @@ final class AutoEngine: NSObject, ObservableObject {
                             self.netRetried = false
                             self.markDone(unlock: unlock, channel: Logic.CH_NET)
                             self.log("✓ 网络\(unlock ? "开锁" : "锁车")成功")
-                            self.lastResult = "网络成功"
+                            self.lastResult = "✓ 网络\(unlock ? "开锁" : "锁车")成功"
                         } else if (r.code == "TE2026" || r.msg.contains("过快")) && !self.netRetried {
                             self.netRetried = true
                             self.lastNetAt = 0     // 重试不再受本地冷却挡
@@ -9375,7 +9375,7 @@ final class AutoEngine: NSObject, ObservableObject {
                             self.netRetried = false
                             self.log("✗ 网络失败 \(r.code) \(r.msg)")
                             Stats.noteFail("网络 \(r.code)")
-                            self.lastResult = "网络失败"
+                            self.lastResult = "✗ 网络失败"
                             self.afterNetFail(unlock: unlock, why: "网络 \(r.code)")
                         }
                     }
@@ -9392,7 +9392,7 @@ final class AutoEngine: NSObject, ObservableObject {
                         self.netRetried = false
                         self.log("✗ 网络异常 \(error.localizedDescription)")
                         Stats.noteFail("网络异常")
-                        self.lastResult = "网络异常"
+                        self.lastResult = "✗ 网络异常"
                         self.afterNetFail(unlock: unlock, why: "网络异常")
                     }
                 }
@@ -11238,7 +11238,7 @@ extension AutoEngine: BleCentralDelegate {
         if ok {
             endAction()
             Haptic.ok()
-            lastResult = msg
+            lastResult = "✓ " + msg
             if wasActing && pendingChannel == Logic.CH_BLE {
                 markDone(unlock: pendingUnlock, channel: Logic.CH_BLE)
             }
@@ -11250,7 +11250,7 @@ extension AutoEngine: BleCentralDelegate {
                     Haptic.fail()
                     log("✗ 蓝牙失败（\(msg)）· 仅蓝牙模式：不转网络，这一笔放弃")
                     Stats.noteFail("蓝牙 \(msg)")
-                    lastResult = msg
+                    lastResult = "✗ " + msg
                     if pendingUnlock { clearVisitOnUnlockFail() } else { noteLockFailed(msg) }
                 } else if fallbackRound < 1 {
                     fallbackRound += 1
@@ -11275,13 +11275,13 @@ extension AutoEngine: BleCentralDelegate {
                         Haptic.fail()
                         log("✗ 蓝牙失败（\(msg)），两条通道都试过了")
                         Stats.noteFail("蓝牙 \(msg)")
-                        lastResult = msg
+                        lastResult = "✗ " + msg
                         if want { clearVisitOnUnlockFail() } else { noteLockFailed(msg) }
                     }
                 }
             } else {
                 acting = false
-                lastResult = msg
+                lastResult = "✗ " + msg
             }
         }
     }
@@ -12862,9 +12862,10 @@ struct MainView: View {
             // 2.33：把原来的「已开启/已关闭」状态格换成「能耗统计」入口。
             //   自动模式的开关状态已由 miniToggle 变色体现（开启时图标变蓝、文字变亮）。
             miniButton(title: "能耗统计",
-                       icon: "chart.bar.fill",
+                       icon: "bolt.circle.fill",
                        enabled: true,
-                       iconSize: 20) {
+                       iconSize: 20,
+                       iconColor: UI.ok) {
                 showEnergy = true
             }
         }
@@ -12886,6 +12887,7 @@ struct MainView: View {
 
     private func miniButton(title: String, icon: String, enabled: Bool,
                             iconSize: CGFloat = 22,
+                            iconColor: Color? = nil,
                             action: @escaping () -> Void) -> some View {
         Button(action: {
             Haptic.tap()
@@ -12895,7 +12897,7 @@ struct MainView: View {
                 Image(systemName: icon)
                     .font(.system(size: iconSize, weight: .regular))
                     .frame(height: 24)
-                    .foregroundColor(enabled ? UI.text.opacity(0.82) : UI.text.opacity(0.22))
+                    .foregroundColor(iconColor ?? (enabled ? UI.text.opacity(0.82) : UI.text.opacity(0.22)))
                 Text(title)
                     .font(.system(size: 12.5))
                     .tracking(0.2)
@@ -15665,6 +15667,18 @@ final class TrackStore {
         var movingSec: Int64
     }
 
+    /// 一段行程。原版列表里的「一条」就是一次从点火到熄火的完整行程：
+    /// 相邻两点间隔超过 `gapSec` 就算熄火停车，切成新的一条。
+    struct Trip {
+        var startAt: Int64      // 毫秒
+        var endAt: Int64
+        var km: Double
+        var movingSec: Int64
+        var avgKph: Double
+        var maxKph: Double
+        var pts: [Pt]
+    }
+
     static let shared = TrackStore()
 
     private let dir: URL
@@ -15740,6 +15754,86 @@ final class TrackStore {
     /// 一天的原始点（WGS-84，未换算）。
     func points(day key: String) -> [Pt] {
         return loadPts(fileURL(key))
+    }
+
+    /// 把一天的点切成一段段行程（按条，原版那种）。
+    ///
+    /// 规则：相邻两点时间间隔超过 `gapSec`（默认 10 分钟）就当作熄火/离网，
+    /// 切成新的一条；单条不足两个点、或没动（里程≈0）的丢掉。
+    /// 返回的行程按时间正序（当天第一条在前）。
+    func trips(day key: String, gapSec: Double = 600) -> [Trip] {
+        let all = loadPts(fileURL(key))
+        guard all.count >= 2 else { return [] }
+
+        // 没时间戳的老数据（1.40 及以前）没法切段，整体算一条。
+        let hasTs = all.contains { $0.ts > 0 }
+        if !hasTs {
+            var t = Trip(startAt: 0, endAt: 0, km: 0, movingSec: 0,
+                         avgKph: 0, maxKph: 0, pts: all)
+            Self.fillTrip(&t)
+            return t.km > 0.02 ? [t] : []
+        }
+
+        // 按时间切段
+        var groups: [[Pt]] = []
+        var cur: [Pt] = [all[0]]
+        for i in 1..<all.count {
+            let dt = Double(all[i].ts - all[i - 1].ts) / 1000.0
+            if dt > gapSec {
+                groups.append(cur)
+                cur = [all[i]]
+            } else {
+                cur.append(all[i])
+            }
+        }
+        groups.append(cur)
+
+        var out: [Trip] = []
+        for g in groups {
+            guard g.count >= 2 else { continue }
+            var t = Trip(startAt: g.first!.ts, endAt: g.last!.ts, km: 0,
+                         movingSec: 0, avgKph: 0, maxKph: 0, pts: g)
+            Self.fillTrip(&t)
+            // 里程 < 20 米（纯静止漂移）不算一趟
+            if t.km > 0.02 { out.append(t) }
+        }
+        return out
+    }
+
+    /// 算一段行程的里程/时长/均速/最高速。和 days() 里同一套口径。
+    private static func fillTrip(_ t: inout Trip) {
+        guard t.pts.count >= 2 else { return }
+        var km = 0.0
+        var maxV = 0.0
+        var sumV = 0.0
+        var nV = 0
+        var movingSec = 0.0
+        for i in 1..<t.pts.count {
+            let a = CLLocation(latitude: t.pts[i - 1].lat, longitude: t.pts[i - 1].lng)
+            let b = CLLocation(latitude: t.pts[i].lat, longitude: t.pts[i].lng)
+            let d = a.distance(from: b)
+            let dt = Double(t.pts[i].ts - t.pts[i - 1].ts) / 1000.0
+            if dt > 0, dt < 600 {
+                let kph = d / dt * 3.6
+                if kph >= 2 {
+                    km += d
+                    movingSec += dt
+                }
+            }
+        }
+        for p in t.pts {
+            if p.kph > maxV { maxV = p.kph }
+            if p.kph > 0 { sumV += p.kph; nV += 1 }
+        }
+        km = km / 1000.0
+        t.km = km
+        t.movingSec = Int64(movingSec)
+        if movingSec >= 30 {
+            t.avgKph = km / (movingSec / 3600.0)
+        } else if nV > 0 {
+            t.avgKph = sumV / Double(nV)
+        }
+        t.maxKph = maxV
     }
 
     /// yyyyMMdd，和文件名一致。给「从车机补历史」用。
@@ -17676,29 +17770,43 @@ struct HistoryPage: View {
     @State private var playing = false
     @State private var timer: Timer? = nil
 
+    // 2.43：当天按「行程」分段（一条一条），不再是整条合并。
+    @State private var trips: [TrackStore.Trip] = []
+    // 点开的是第几条（nil = 没点开，还在列表）。
+    @State private var opened: Int? = nil
+
     // 逆地理结果缓存，key 是「天 + 起止标记」。
     @State private var places: [String: String] = [:]
 
     var body: some View {
         VStack(spacing: 0) {
-            PageTopBar(title: "历史轨迹",
-                       rightText: "切换",
-                       onBack: onBack,
-                       onRight: { mapMode = !mapMode })
-
-            if days.isEmpty {
-                emptyView
+            if let o = opened {
+                // 点开了某一条行程 → 只看这一条的回放
+                PageTopBar(title: tripTitle(o),
+                           rightText: "",
+                           onBack: { closeTrip() })
+                replayPage
             } else {
-                dayTabs
-                ScrollView {
-                    VStack(spacing: 12) {
-                        if mapMode { mapBox }
-                        summaryBox
-                        placeBox
-                        if mapMode { replayBar }
-                        footNote
+                PageTopBar(title: "历史轨迹",
+                           rightText: days.isEmpty ? "" : "切换",
+                           onBack: onBack,
+                           onRight: { mapMode = !mapMode })
+
+                if days.isEmpty {
+                    emptyView
+                } else {
+                    dayTabs
+                    if mapMode {
+                        ScrollView {
+                            VStack(spacing: 12) {
+                                mapBox
+                                footNote
+                            }
+                            .padding(14)
+                        }
+                    } else {
+                        tripList
                     }
-                    .padding(14)
                 }
             }
         }
@@ -17757,18 +17865,83 @@ struct HistoryPage: View {
         .buttonStyle(PlainButtonStyle())
     }
 
-    // MARK: 当天小结（截图里那一行四个数）
+    // MARK: 当天行程列表（2.43：一条一条，可点开）
 
-    private var summaryBox: some View {
-        HStack(spacing: 0) {
-            statCell("flag.fill", kmText, UI.text)
-            statCell("clock", durText, UI.text)
-            statCell("speedometer", avgText, UI.text)
-            statCell("exclamationmark.circle.fill", maxText, UI.bad)
+    private var tripList: some View {
+        ScrollView {
+            if trips.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "map.fill")
+                        .font(.system(size: 30))
+                        .foregroundColor(UI.dim)
+                    Text("这天没有分段的行程")
+                        .font(.system(size: 13))
+                        .foregroundColor(UI.text)
+                    Text("可能只有零星几个点、没连成一段；\n点右上「切换」看整天的轨迹线。")
+                        .font(.system(size: 12))
+                        .foregroundColor(UI.dim)
+                        .multilineTextAlignment(.center)
+                }
+                .padding(.top, 40)
+                .frame(maxWidth: .infinity)
+            } else {
+                VStack(spacing: 12) {
+                    ForEach(trips.indices, id: \.self) { i in
+                        tripCard(i, trips[i])
+                    }
+                    footNote
+                }
+                .padding(14)
+            }
         }
-        .padding(.vertical, 12)
-        .background(UI.card)
-        .cornerRadius(11)
+    }
+
+    private func tripCard(_ i: Int, _ t: TrackStore.Trip) -> some View {
+        let key = (cur?.key ?? "") + "-t" + String(i)
+        return Button {
+            openTrip(i)
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                // 第一行：序号 + 出发时间
+                HStack(spacing: 6) {
+                    Text("第\(i + 1)段")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(UI.bad)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(UI.bad.opacity(0.12))
+                        .clipShape(Capsule())
+                    Text(mpStamp(t.startAt))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(UI.text)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(UI.dim)
+                }
+
+                // 第二行：四项小结
+                HStack(spacing: 0) {
+                    statCell("flag.fill", tripKmText(t), UI.text)
+                    statCell("clock", tripDurText(t), UI.text)
+                    statCell("speedometer", tripAvgText(t), UI.text)
+                    statCell("exclamationmark.circle.fill", tripMaxText(t), UI.bad)
+                }
+
+                Rectangle().fill(UI.line).frame(height: 1)
+
+                // 第三行：起止位置
+                VStack(alignment: .leading, spacing: 4) {
+                    placeLine(key + "-0", prefix: "起")
+                    placeLine(key + "-1", prefix: "止")
+                }
+            }
+            .padding(12)
+            .background(UI.card)
+            .cornerRadius(11)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
     }
 
     private func statCell(_ icon: String, _ text: String, _ color: Color) -> some View {
@@ -17785,31 +17958,9 @@ struct HistoryPage: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: 起止时间与位置
-
-    private var placeBox: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("开始时间：" + mpStamp(cur?.startAt ?? 0))
-                .font(.system(size: 13))
-                .foregroundColor(UI.text)
-            placeLine(placeKey(0))
-
-            Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 2)
-
-            Text("结束时间：" + mpStamp(cur?.endAt ?? 0))
-                .font(.system(size: 13))
-                .foregroundColor(UI.text)
-            placeLine(placeKey(1))
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(UI.card)
-        .cornerRadius(11)
-    }
-
-    private func placeLine(_ key: String) -> some View {
+    private func placeLine(_ key: String, prefix: String = "位置") -> some View {
         HStack(alignment: .top, spacing: 0) {
-            Text("位置：")
+            Text(prefix + "：")
                 .font(.system(size: 12))
                 .foregroundColor(UI.dim)
             Text(places[key] ?? "定位中…")
@@ -17818,6 +17969,17 @@ struct HistoryPage: View {
                 .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
         }
+    }
+
+    // MARK: 单条回放页
+
+    private var replayPage: some View {
+        VStack(spacing: 0) {
+            mapBox
+            replayBar
+            Spacer(minLength: 0)
+        }
+        .padding(14)
     }
 
     // MARK: 地图（「切换」之后）
@@ -18000,31 +18162,27 @@ struct HistoryPage: View {
         return days[sel]
     }
 
-    private var kmText: String {
-        return String(format: "%.2fKM", cur?.km ?? 0)
+    private func tripKmText(_ t: TrackStore.Trip) -> String {
+        return String(format: "%.2fKM", t.km)
     }
 
-    private var durText: String {
-        guard let d = cur else { return "--" }
-        // 1.42：服务端 `u` 字段就是时间戳，补回来的天数也算得出来。
-        // 优先用「行驶时长」（只算在动的那几段），停车时间不计；
-        // 老数据没有这个值就退回首末时间差。
-        var sec = d.movingSec
+    private func tripDurText(_ t: TrackStore.Trip) -> String {
+        var sec = t.movingSec
         if sec <= 0 {
-            guard d.startAt > 0, d.endAt > d.startAt else { return "--" }
-            sec = (d.endAt - d.startAt) / 1000
+            if t.startAt > 0, t.endAt > t.startAt { sec = (t.endAt - t.startAt) / 1000 }
+            else { return "--" }
         }
         return String(sec / 60) + "分" + String(sec % 60) + "秒"
     }
 
-    private var avgText: String {
-        guard let d = cur, d.avgKph > 0.05 else { return "--" }
-        return String(format: "%.1fKM/H", d.avgKph)
+    private func tripAvgText(_ t: TrackStore.Trip) -> String {
+        guard t.avgKph > 0.05 else { return "--" }
+        return String(format: "%.1fKM/H", t.avgKph)
     }
 
-    private var maxText: String {
-        guard let d = cur, d.maxKph > 0.5 else { return "--" }
-        return String(format: "%.0fKM/H", d.maxKph)
+    private func tripMaxText(_ t: TrackStore.Trip) -> String {
+        guard t.maxKph > 0.5 else { return "--" }
+        return String(format: "%.0fKM/H", t.maxKph)
     }
 
     private var curIdx: Int {
@@ -18046,9 +18204,37 @@ struct HistoryPage: View {
         return String(format: "%.0f km/h", curPt?.kph ?? 0)
     }
 
-    private func placeKey(_ tag: Int) -> String {
-        guard let d = cur else { return "none-" + String(tag) }
-        return d.key + "-" + String(tag)
+    // MARK: 点开 / 返回
+
+    /// 点开某条行程：把回放用的 raw/pts 换成这一段的点，镜头框进这一段。
+    private func openTrip(_ i: Int) {
+        guard i >= 0, i < trips.count else { return }
+        let t = trips[i]
+        opened = i
+        stopTimer()
+        playing = false
+        idx = 0
+        raw = t.pts
+        var out: [CLLocationCoordinate2D] = []
+        out.reserveCapacity(t.pts.count)
+        for p in t.pts {
+            out.append(MapGeo.display(lat: p.lat, lng: p.lng))
+        }
+        pts = out
+    }
+
+    private func closeTrip() {
+        opened = nil
+        stopTimer()
+        playing = false
+        // 回到列表后，把地图模式用的整段线恢复成当天全部点。
+        loadDay()
+    }
+
+    private func tripTitle(_ i: Int) -> String {
+        guard i >= 0, i < trips.count else { return "行程回放" }
+        let t = trips[i]
+        return "第\(i + 1)段 " + mpStamp(t.startAt)
     }
 
     private func load() {
@@ -18057,16 +18243,20 @@ struct HistoryPage: View {
         if !days.isEmpty { loadDay() }
     }
 
-    /// 换一天：读点、画线、清回放位置、重新解析起止地点。
+    /// 换一天：切出当天的行程列表，同时准备地图模式用的整段线。
     private func loadDay() {
         stopTimer()
         playing = false
         idx = 0
+        opened = nil
         guard let d = cur else {
             raw = []
             pts = []
+            trips = []
             return
         }
+        trips = TrackStore.shared.trips(day: d.key)
+        // 地图模式：整天的点还是连成一条线（多趟也能一次框进屏幕）。
         raw = TrackStore.shared.points(day: d.key)
         var out: [CLLocationCoordinate2D] = []
         out.reserveCapacity(raw.count)
@@ -18074,9 +18264,13 @@ struct HistoryPage: View {
             out.append(MapGeo.display(lat: p.lat, lng: p.lng))
         }
         pts = out
-        if let a = raw.first { askPlace(d.key, 0, a.lat, a.lng) }
-        if let b = raw.last { askPlace(d.key, 1, b.lat, b.lng) }
-        e.log("▶ 历史轨迹 " + d.key + " 共 " + String(raw.count) + " 点")
+        // 逆地理：每条行程的起止都去解析一遍（key 带行程序号）。
+        for (i, t) in trips.enumerated() {
+            if let a = t.pts.first { askPlace(d.key + "-t" + String(i), 0, a.lat, a.lng) }
+            if let b = t.pts.last { askPlace(d.key + "-t" + String(i), 1, b.lat, b.lng) }
+        }
+        e.log("▶ 历史轨迹 " + d.key + " 共 " + String(trips.count) + " 段 / "
+              + String(raw.count) + " 点")
     }
 
     /// 逆地理。原版这两行是「省市区街道 + 门牌 + [POI 名 距离]」。
