@@ -6722,7 +6722,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2310c"
+    static let buildTag = "b2310d"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -7502,7 +7502,7 @@ final class AutoEngine: NSObject, ObservableObject {
                     doorWaitUntil = nowMs + 8000
                     log("锁车前门位未知 → 先连蓝牙拿一次门位（最多等 8 秒）")
                     ble.ensureConnected()
-                    whyText = "正在确认车门状态，最多等 8 秒…"
+                    whyText = "正在确认车门状态"
                     holdForDoor = true
                 } else if nowMs < doorWaitUntil {
                     holdForDoor = true
@@ -7518,7 +7518,7 @@ final class AutoEngine: NSObject, ObservableObject {
                 doorFresh = doorKnown && (CarAPI.nowMs() - doorMs) < doorStaleMs
                 if store.flag(StoreKey.doorGuard, true),
                    Logic.doorBlocksLock(doorKnown: doorFresh, doorOpen: doorOpen) {
-                    whyText = "有车门开着，暂停锁车（关好会自动补锁）"
+                    whyText = "车门开着，暂停锁车"
                     log("⚠ 检测到车门没关好，本轮不落锁（关好后会自动补锁）")
                     if store.notifyEnabled, nowMs - doorBlockAt > 60000 {
                         doorBlockAt = nowMs
@@ -7554,12 +7554,12 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 只能去诊断页逐条翻 —— 而这恰恰是最常被问的问题。
     private func refreshWhy(_ now: Int64) {
         if !running { whyText = "自动模式已关闭"; return }
-        if store.washUntil > now { whyText = "洗车 / 代客模式：自动判定已暂停（手动照常）"; return }
-        if drivingNow { whyText = "车辆行驶中 · 自动开锁 / 锁车已暂停（手动照常）"; return }
-        if netPendAt > 0 { whyText = "指令已发出，等车机确认…"; return }
-        if doorWaitUntil > 0 { whyText = "正在确认车门状态，最多等 8 秒…"; return }
+        if store.washUntil > now { whyText = "洗车代客已暂停"; return }
+        if drivingNow { whyText = "行驶中已暂停"; return }
+        if netPendAt > 0 { whyText = "已发指令等确认"; return }
+        if doorWaitUntil > 0 { whyText = "正在确认车门状态"; return }
         if store.chMode == Logic.MODE_BLE && !ble.isConnected {
-            whyText = "仅蓝牙模式 · 正在重连车机（连不上这一笔就放弃）"
+            whyText = "蓝牙重连中"
             return
         }
         if !armedKnown { whyText = "还没收到车锁状态"; return }
@@ -7573,44 +7573,44 @@ final class AutoEngine: NSObject, ObservableObject {
                     // 别让用户以为「再等两秒它就会开」而站在车边等成罚站。
                     // 1.55：等待秒数与总开关都可以在设置里改，文案跟着走。
                     if !selfUnlockOn {
-                        whyText = "车辆刚自己上锁 · 「自锁后自动开」已关闭，拉门或用 App 开锁"
+                        whyText = "自锁后自动开关闭"
                     } else if st.flipUnlockUsed {
-                        whyText = "车辆刚自己上锁 · 本次到访已自动开过一次，拉门或用 App 开锁"
+                        whyText = "本次已自动开过"
                     } else {
-                        whyText = "车辆刚自己上锁 · 站在车边约 \(Int(selfUnlockSec)) 秒后会自动开一次（走开则不开）"
+                        whyText = "\(Int(selfUnlockSec))秒后自动开"
                     }
                 } else {
-                    whyText = "本次到访刚锁过车 · 走开再回来才会自动开"
+                    whyText = "走开再回来才开"
                 }
                 return
             }
             if isNearNow() {
                 let readyLock = driveRunning && !drivingNow && readyAutoLocked && !driveUnlocked
                 if !armed && !readyLock {
-                    whyText = "在车旁 · 车是开着的"
+                    whyText = "在车旁，车开着"
                 } else if st.unlockedThisVisit {
-                    whyText = "本次到访已开过锁；走开再回来才会自动开"
+                    whyText = "走开再回来才开"
                 } else {
-                    whyText = "在车旁 · 开锁冷却中"
+                    whyText = "在车旁，开锁冷却中"
                 }
             } else {
                 // 1.26：把「差多少」直接写出来。用户在门口罚站时，最想知道的
                 // 就是「-75 差 3dB 到不了 -72」，而不是一句「蓝牙已连接」。
                 let r = rssiSmooth
                 if r > -120 && r < store.cfg.thr {
-                    whyText = "信号 \(r)dBm 未达门限 \(store.cfg.thr)dBm · 再靠近一点，或等重连即开"
+                    whyText = "信号不足，再靠近"
                 } else {
-                    whyText = "蓝牙已连接 · 走开后断开 \(store.cfg.awayMs / 1000) 秒自动锁"
+                    whyText = "走开 \(store.cfg.awayMs / 1000) 秒自动锁"
                 }
             }
             return
         }
 
         // ── 蓝牙没信号：判据只有「断开够久」（1.50 删掉了定位判距）──
-        whyText = "蓝牙已断 · 离开满 \(store.cfg.awayMs / 1000) 秒后锁车"
-        if !armed && !st.visited { whyText = "没靠近过这辆车，不会自动锁"; return }
+        whyText = "离开 \(store.cfg.awayMs / 1000) 秒后锁车"
+        if !armed && !st.visited { whyText = "没靠近过，不自动锁"; return }
         if doorKnown && (now - doorMs) < doorStaleMs && doorOpen {
-            whyText = "有车门开着，暂停锁车"
+            whyText = "车门开着，暂停锁车"
             return
         }
         whyText = ""
@@ -8100,7 +8100,7 @@ final class AutoEngine: NSObject, ObservableObject {
             if self.armedKnown, self.armed == !want {
                 self.log("· 重试前发现已经是「\(want ? "已解锁" : "已锁车")」→ 不再下发")
                 self.busy38Retries = 0
-                self.lastResult = "已经\(want ? "解锁" : "锁车")了"
+                self.lastResult = "已经\(want ? "解锁" : "锁车")"
                 Haptic.ok()
                 return
             }
@@ -8230,7 +8230,7 @@ final class AutoEngine: NSObject, ObservableObject {
             let dt = now - cmdAt
             if cmdAt > 0 && dt >= 0 && dt < 5000 {
                 log("· 手动\(name)：\(dt)ms 前刚成功执行过一次 → 已是目标状态，不重复下发")
-                lastResult = "已经\(unlock ? "解锁" : "锁车")了"
+                lastResult = "已经\(unlock ? "解锁" : "锁车")"
                 // 1.74/1.75：这一段只在非行驶态进入，不能动 driveUnlocked
                 // （停车时的开锁不代表行驶中也未锁）
                 Haptic.ok()
@@ -8245,13 +8245,13 @@ final class AutoEngine: NSObject, ObservableObject {
             } else {
                 if let q = manualQueued, now - manualQueuedAt < 8000 {
                     log("· 手动\(name)：已经排着一笔\(q ? "开锁" : "锁车")，这次点击忽略")
-                    lastResult = "队列里已有一笔，马上发"
+                    lastResult = "队列里已有，马上发"
                     return
                 }
                 manualQueued = unlock
                 manualQueuedAt = now
                 log("· 手动\(name)：上一条还在执行 → 排队，等它结束立刻发")
-                lastResult = "等上一条完成 · 已排队"
+                lastResult = "等上一条完成"
                 return
             }
         }
@@ -8321,7 +8321,7 @@ final class AutoEngine: NSObject, ObservableObject {
         // 免得将来改界面时又把「一条网络指令都不发」破了。
         if store.chMode == Logic.MODE_BLE {
             log("· 仅蓝牙模式：网络指令已禁用（要发请先切到「智能」或「仅网络」）")
-            lastResult = "仅蓝牙模式已禁用网络"
+            lastResult = "仅蓝牙已禁网"
             return
         }
         log("▶ 网络\(unlock ? "开锁" : "锁车")")
@@ -8329,7 +8329,7 @@ final class AutoEngine: NSObject, ObservableObject {
         // 1.53：这两条以前完全没有互斥，`acting` 为真时点一下会把状态整个覆盖，
         // 两条指令同时在飞，谁回来算谁的 —— 观感是「乱」。
         guard !acting else {
-            lastResult = "正在执行，等这一条回来"
+            lastResult = "正在执行，稍候"
             log("· 网络\(unlock ? "开锁" : "锁车")：上一条还在执行 → 忽略")
             return
         }
@@ -8627,7 +8627,7 @@ final class AutoEngine: NSObject, ObservableObject {
                 let want = raceUnlock
                 let man = !raceAuto
                 log("· 车机正忙（返回 38）→ 0.9 秒后自动重试（第 \(attempt)/2 次）")
-                lastResult = "车机正忙，正在重试…"
+                lastResult = "车机正忙，正在重试"
                 scheduleBusyRetry(unlock: want, manual: man, attempt: attempt)
                 return
             }
@@ -8637,11 +8637,11 @@ final class AutoEngine: NSObject, ObservableObject {
             if raceUnlock {
                 Stats.unlockResult(ch: 0, ms: ms, ok: false, raced: true)
                 Stats.noteFail("两路都失败（\(msg)）")
-                lastResult = "开锁失败（两条通道都没通）"
+                lastResult = "开锁失败"
             } else {
                 Stats.lockResult(ok: false)
                 Stats.noteFail("两路都失败（\(msg)）")
-                lastResult = "锁车失败（两条通道都没通）"
+                lastResult = "锁车失败"
                 if raceAuto {
                     noteLockFailed("竞速两条通道都失败")
                 } else {
@@ -8701,7 +8701,7 @@ final class AutoEngine: NSObject, ObservableObject {
             }
             Stats.unlockResult(ch: ch, ms: ms, ok: true, raced: true)
             if store.notifyEnabled { Notify.shared.unlockTick() }
-            lastResult = "开锁成功（\(Logic.channelName(ch))）"
+            lastResult = "开锁成功"
         } else {
             lastLockAt = now
             st.visited = false
@@ -8745,7 +8745,7 @@ final class AutoEngine: NSObject, ObservableObject {
                 Notify.shared.autoLocked(distText: d)
                 log("· 已发通知：已自动锁车" + (d.isEmpty ? "" : " · \(d)"))
             }
-            lastResult = "锁车成功（\(Logic.channelName(ch))）"
+            lastResult = "锁车成功"
         }
         statsText = Stats.summary()
         // 9 秒后回查一次，确认车机真的锁上了。
@@ -8944,7 +8944,7 @@ final class AutoEngine: NSObject, ObservableObject {
                             self.netRetried = false
                             self.log("✗ 网络失败 \(r.code) \(r.msg)")
                             Stats.noteFail("网络 \(r.code)")
-                            self.lastResult = "网络失败 \(r.code)"
+                            self.lastResult = "网络失败"
                             self.afterNetFail(unlock: unlock, why: "网络 \(r.code)")
                         }
                     }
@@ -9096,7 +9096,7 @@ final class AutoEngine: NSObject, ObservableObject {
             // 新指令的清零在 `requestAction` 开头。
             netUnconfirmed = false
             lastResult = "已发出，等车机确认"
-            whyText = "已发出指令，等车机确认…"
+            whyText = "已发指令，等确认"
             log("网络\(unlock ? "开锁" : "锁车")已受理 → 等状态帧确认（不预先改写锁态）")
             // 走网络时蓝牙通常已经断了，收不到状态帧，只能靠主动查。
             // 这里排一次"到点再看一眼"，否则没有任何事件会驱动 evaluate，
@@ -9184,9 +9184,9 @@ final class AutoEngine: NSObject, ObservableObject {
                         Notify.shared.autoLocked(distText: d)
                         log("· 已发通知：已自动锁车" + (d.isEmpty ? "" : " · \(d)"))
                     }
-                    whyText = "已锁车（车机已确认）"
+                    whyText = "已锁车"
                 } else {
-                    whyText = "已解锁（车机已确认）"
+                    whyText = "已解锁"
                 }
             } else if age > Logic.VERIFY_WINDOW_MS {
                 let wasUnlock = netPendUnlock
@@ -9205,7 +9205,7 @@ final class AutoEngine: NSObject, ObservableObject {
                     netPendRounds += 1
                     netPendAt = now
                     log("↻ 车机还没确认\(wasUnlock ? "开锁" : "锁车") → 第 \(netPendRounds)/\(maxRounds) 轮重发")
-                    whyText = "重发\(wasUnlock ? "开锁" : "锁车")（第 \(netPendRounds) 轮）…"
+                    whyText = "重发\(wasUnlock ? "开锁" : "锁车")，第 \(netPendRounds) 轮"
                     if !dispatchFallback(unlock: wasUnlock) {
                         log("· 上一条指令还没结束，下一拍再重发")
                     }
@@ -9224,7 +9224,7 @@ final class AutoEngine: NSObject, ObservableObject {
                             // 返回值是「是否真的发出去」，这里不用，加 _ = 消掉编译警告
                             _ = Notify.shared.lockUnconfirmed(distText: notifyDistText())
                         }
-                        whyText = "⚠ 锁车没能确认，请手动核对车锁"
+                        whyText = "⚠锁车没确认"
                     } else {
                         // 1.52：开锁一直没确认，必须把「本次到访已开过」还回去。
                         // 之前这里只写一句话就结束，标记还留着 —— 车锁着、人站在
@@ -9234,7 +9234,7 @@ final class AutoEngine: NSObject, ObservableObject {
                         // 1.53：这条以前只写界面，不进统计 —— 于是「网络受理就算成功」
                         // 会把这个数字算高的。失败原因至少留一笔，方便下次定位。
                         Stats.noteFail("开锁重发 \(maxRounds) 轮未确认")
-                        whyText = "⚠ 开锁没能确认 · 车可能还锁着，已放开重试（拉门或再点一次）"
+                        whyText = "⚠开锁没确认"
                     }
                 }
             }
@@ -9372,7 +9372,7 @@ final class AutoEngine: NSObject, ObservableObject {
         }
         let beforeTdt = car?.tdt ?? 0
         let beforeSdt = car?.sdt ?? 0
-        refreshNote = "正在读取最新状态…"
+        refreshNote = "正在读取最新状态"
         // 2.05：点「刷新车辆状态」时两个账号一起刷 —— A 账号走上面的 203100，
         // B 账号（菱菱邦）顺带读一次车况。没登录 B 账号时 refresh() 内部会跳过。
         LLBStore.shared.refresh()
@@ -9384,7 +9384,7 @@ final class AutoEngine: NSObject, ObservableObject {
         ensureSession { ok in
             guard ok else {
                 self.refreshing = false
-                self.noteRefresh("没有有效会话，读取失败")
+                self.noteRefresh("会话失效")
                 self.log("⚠ 没有有效会话，刷新没做成")
                 return
             }
@@ -9428,11 +9428,11 @@ final class AutoEngine: NSObject, ObservableObject {
                 if posNew || beatNew {
                     if posNew {
                         let when = CarAPI.fmt("HH:mm:ss", Date(timeIntervalSince1970: Double(tdt)))
-                        self.noteRefresh("✓ 位置已更新到 " + when)
+                        self.noteRefresh("✓ 位置已更新")
                         self.log("✓ 状态已刷新（等了 " + String(spent) + " 秒），位置时间 " + when)
                     } else {
                         let when = CarAPI.fmt("HH:mm", Date(timeIntervalSince1970: Double(sdt)))
-                        self.noteRefresh("✓ 车机在线（" + when + " 有上报），位置没变")
+                        self.noteRefresh("✓ 车机在线，位置没变")
                         self.log("✓ 车机有回（等了 " + String(spent) + " 秒），位置没动，数据已是最新")
                     }
                     self.refreshing = false
@@ -9443,7 +9443,7 @@ final class AutoEngine: NSObject, ObservableObject {
                 if spent >= 6 && sdt > 0 && ageSec <= 240 {
                     let when = CarAPI.fmt("HH:mm", Date(timeIntervalSince1970: Double(sdt)))
                     let mins = Int(max(0, ageSec) / 60)
-                    self.noteRefresh("✓ 车机在线（" + when + " 有上报，\(mins) 分钟前），位置没变")
+                    self.noteRefresh("✓ 车机在线，位置没变")
                     self.log("✓ 车机在线（等了 " + String(spent) + " 秒），\(mins) 分钟前有上报，车停着位置不会变")
                     self.refreshing = false
                     return
@@ -9458,7 +9458,7 @@ final class AutoEngine: NSObject, ObservableObject {
                     let mins = Int(max(0, CarAPI.nowMs() / 1000 - c.sdt) / 60)
                     tail = "；车机最后上报 " + CarAPI.fmt("MM-dd HH:mm",
                             Date(timeIntervalSince1970: Double(c.sdt))) + "（\(mins) 分钟前）"
-                    head = "✗ 车机没响应 · 最后上报 \(mins) 分钟前"
+                    head = "✗ 车机没响应"
                 }
                 self.refreshing = false
                 self.noteRefresh(head)
@@ -10839,7 +10839,7 @@ extension AutoEngine: BleCentralDelegate {
                         busy38Retries += 1
                         let attempt = busy38Retries
                         log("· 车机正忙（返回 38）→ 0.9 秒后自动重试（第 \(attempt)/2 次）")
-                        lastResult = "车机正忙，正在重试…"
+                        lastResult = "车机正忙，正在重试"
                         scheduleBusyRetry(unlock: want, manual: man, attempt: attempt)
                     } else {
                         busy38Retries = 0
@@ -12164,11 +12164,6 @@ struct MainView: View {
                             .padding(.leading, 1)
                         armedLabel
                     }
-                    if let n = heroNote {
-                        noteLine(n.text, color: n.color, bold: n.text.hasPrefix("✓"))
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
                     speedSnapshotNote
                 }
                 Spacer(minLength: 6)
@@ -12256,13 +12251,6 @@ struct MainView: View {
         .accessibilityLabel(place)
     }
 
-    private func noteLine(_ text: String, color: Color, bold: Bool) -> some View {
-        Text(text)
-            .font(.system(size: 12, weight: bold ? .semibold : .regular))
-            .foregroundColor(color)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
     // MARK: 三格指标（细线分隔）
 
     private var metricsBlock: some View {
@@ -12314,21 +12302,32 @@ struct MainView: View {
         }
     }
 
-    /// 2.32：蓝牙格单行排版 ——「蓝牙 ● -58dBm」，圆点夹在文字与信号之间。
+    /// 2.32：蓝牙格两行排版 —— 第一行「蓝牙 ● -58dBm」，第二行小字显示提醒信息
+    ///   （⚠警告 / 操作结果 / 刷新结论，优先级同 heroNote）。圆点夹在文字与信号之间。
     private var bleCell: some View {
-        HStack(spacing: 5) {
-            Text(bleCellText)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(UI.text)
-                .lineLimit(1)
-            Circle()
-                .fill(e.connected ? UI.ok : UI.dim.opacity(0.55))
-                .frame(width: 5, height: 5)
-            Text(bleSignalLabel)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(UI.text)
-                .lineLimit(1)
-                .minimumScaleFactor(0.72)
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 5) {
+                Text(bleCellText)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(UI.text)
+                    .lineLimit(1)
+                Circle()
+                    .fill(e.connected ? UI.ok : UI.dim.opacity(0.55))
+                    .frame(width: 5, height: 5)
+                Text(bleSignalLabel)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(UI.text)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.72)
+            }
+            if let n = heroNote {
+                Text(n.text)
+                    .font(.system(size: 10))
+                    .foregroundColor(n.color)
+                    .lineLimit(2)
+                    .minimumScaleFactor(0.75)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 8)
@@ -12336,34 +12335,28 @@ struct MainView: View {
     }
 
     /// 2.32：第二格刷新按钮，居中竖排两行时间（车机 / 车控）。
-    ///   整格就是一个大按钮，点一下触发 e.manualRefresh()（双账号全刷新）；
-    ///   刷新过程中整格显示「读取中…」。无顶部图标，与左右格视觉一致。
+    ///   整格就是一个大按钮，点一下触发 e.manualRefresh()（双账号全刷新）。
+    ///   2.32：刷新时两行时间不消失、不被「读取中…」替换，只把颜色变淡提示「正在刷新」，
+    ///   读完恢复常色。无顶部图标，与左右格视觉一致。
     private var refreshCell: some View {
         Button(action: {
             Haptic.tap()
             e.manualRefresh()
         }) {
             VStack(alignment: .center, spacing: 2) {
-                if e.refreshing {
-                    Text("读取中…")
+                if !gsmTimeText.isEmpty {
+                    Text("车机 \(gsmTimeText)")
                         .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(UI.dim)
+                        .foregroundColor(e.refreshing ? UI.dim : UI.text)
                         .lineLimit(1)
-                } else {
-                    if !gsmTimeText.isEmpty {
-                        Text("车机 \(gsmTimeText)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(UI.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
-                    if !llbTimeText.isEmpty {
-                        Text("车控 \(llbTimeText)")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundColor(UI.text)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                    }
+                        .minimumScaleFactor(0.8)
+                }
+                if !llbTimeText.isEmpty {
+                    Text("车控 \(llbTimeText)")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(e.refreshing ? UI.dim : UI.text)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
             }
             .frame(maxWidth: .infinity)
@@ -12372,7 +12365,6 @@ struct MainView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PlainButtonStyle())
-        .disabled(e.refreshing)
         .accessibilityLabel("刷新车辆状态")
     }
 
