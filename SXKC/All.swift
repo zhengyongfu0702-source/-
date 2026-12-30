@@ -3909,6 +3909,7 @@ final class CarAPI {
         var lng: Double
         var ts: Int64      // 毫秒；服务端给秒，这里乘过 1000
         var kph: Double
+        var volt: Double   // 电压，单位 0.1V（服务端 `v`，125=12.5V）。0 表示老数据没有。
     }
 
     /// 取某一天的轨迹点。`dayStartSec` 是那天 0 点的 unix 秒。
@@ -3967,7 +3968,10 @@ final class CarAPI {
             }
             // s 是速度 KM/H
             let kph = CarAPI.num(row["s"]) ?? CarAPI.num(row["speed"]) ?? 0
-            out.append(HistoryPoint(lat: a, lng: o, ts: ms, kph: max(0, kph)))
+            // v 是电压（0.1V 单位），点火时发电机充电 ~14V，熄火掉到 ~12.5V，
+            // 这是判断「点火/熄火」、把一天切成一条条行程的关键。
+            let volt = CarAPI.num(row["v"]) ?? CarAPI.num(row["volt"]) ?? 0
+            out.append(HistoryPoint(lat: a, lng: o, ts: ms, kph: max(0, kph), volt: volt))
         }
 
         // 服务端按时间正序给，但有的版本倒序 —— 统一按时间排，
@@ -7153,7 +7157,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b23116"
+    static let buildTag = "b23117"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -15650,6 +15654,7 @@ final class TrackStore {
         var lng: Double
         var ts: Int64      // 毫秒
         var kph: Double
+        var volt: Double   // 电压 0.1V；0 表示老数据没有。点火~14V，熄火~12.5V。
     }
 
     /// 一天的小结。对应原版列表里的一行：日期 / 里程 / 平均速度 / 最高速度。
@@ -15718,9 +15723,11 @@ final class TrackStore {
                   let a = r[0] as? Double, let b = r[1] as? Double else { continue }
             var t: Int64 = 0
             var v: Double = 0
+            var volt: Double = 0
             if r.count >= 3, let x = r[2] as? Double { t = Int64(x) }
             if r.count >= 4, let x = r[3] as? Double { v = x }
-            out.append(Pt(lat: a, lng: b, ts: t, kph: v))
+            if r.count >= 5, let x = r[4] as? Double { volt = x }
+            out.append(Pt(lat: a, lng: b, ts: t, kph: v, volt: volt))
         }
         return out
     }
@@ -15729,7 +15736,7 @@ final class TrackStore {
         var rows: [[Double]] = []
         rows.reserveCapacity(pts.count)
         for p in pts {
-            rows.append([p.lat, p.lng, Double(p.ts), p.kph])
+            rows.append([p.lat, p.lng, Double(p.ts), p.kph, p.volt])
         }
         if let data = try? JSONSerialization.data(withJSONObject: rows, options: []) {
             try? data.write(to: url, options: .atomic)
@@ -15747,7 +15754,7 @@ final class TrackStore {
                 .distance(from: CLLocation(latitude: lat, longitude: lng))
             if d < 15 || t - last.ts < 30_000 { return }
         }
-        pts.append(Pt(lat: lat, lng: lng, ts: t, kph: max(0, kph)))
+        pts.append(Pt(lat: lat, lng: lng, ts: t, kph: max(0, kph), volt: 0))
         savePts(pts, to: url)
     }
 
@@ -15758,14 +15765,21 @@ final class TrackStore {
 
     /// 把一天的点切成一段段行程（按条，原版那种）。
     ///
-    /// 规则：相邻两点时间间隔超过 `gapSec`（默认 10 分钟）就当作熄火/离网，
-    /// 切成新的一条；单条不足两个点、或没动（里程≈0）的丢掉。
+    /// 原版「一条」的边界是**点火 → 熄火**：车每次点火（发电机充电，电压 ~14V）
+    /// 到下次熄火（纯电瓶，电压掉到 ~12.5V）算一趟。哪怕原地没动（0 公里）、
+    /// 或者只挪了个车，也各记一条。所以这里用**电压**来切，而不是时间间隔
+    /// （车熄火停车时车机也会持续上报，按时间间隔会把一整天切成错的一段段）。
+    ///
+    /// - `volt >= 130`（14.0V+）＝点火/行驶中
+    /// - `volt <= 129`（12.5~12.7V）＝熄火
+    ///
+    /// 老数据（没有电压，1.40 及以前）退回「时间间隔 > gapSec」切。
     /// 返回的行程按时间正序（当天第一条在前）。
     func trips(day key: String, gapSec: Double = 600) -> [Trip] {
         let all = loadPts(fileURL(key))
         guard all.count >= 2 else { return [] }
 
-        // 没时间戳的老数据（1.40 及以前）没法切段，整体算一条。
+        // 没时间戳的老数据没法切段，整体算一条。
         let hasTs = all.contains { $0.ts > 0 }
         if !hasTs {
             var t = Trip(startAt: 0, endAt: 0, km: 0, movingSec: 0,
@@ -15774,16 +15788,37 @@ final class TrackStore {
             return t.km > 0.02 ? [t] : []
         }
 
-        // 按时间切段
+        // 有没有电压数据决定用哪套切分。
+        let hasVolt = all.contains { $0.volt > 0 }
+
         var groups: [[Pt]] = []
         var cur: [Pt] = [all[0]]
-        for i in 1..<all.count {
-            let dt = Double(all[i].ts - all[i - 1].ts) / 1000.0
-            if dt > gapSec {
-                groups.append(cur)
-                cur = [all[i]]
-            } else {
-                cur.append(all[i])
+
+        if hasVolt {
+            // 按「点火/熄火」切：相邻两点，电压从 >=130 掉到 <=129 是熄火，
+            // 一段行程 = 从「点火点」开始，到「熄火点」结束。
+            // 我们在「熄火 → 点火」跳变处（下一趟开始）切新的一段。
+            for i in 1..<all.count {
+                let prevOn = all[i - 1].volt >= 130
+                let curOn = all[i].volt >= 130
+                // 熄火(<=129) → 点火(>=130)：新一趟开始，切段。
+                if !prevOn, curOn, !cur.isEmpty {
+                    groups.append(cur)
+                    cur = [all[i]]
+                } else {
+                    cur.append(all[i])
+                }
+            }
+        } else {
+            // 老数据按时间间隔切
+            for i in 1..<all.count {
+                let dt = Double(all[i].ts - all[i - 1].ts) / 1000.0
+                if dt > gapSec {
+                    groups.append(cur)
+                    cur = [all[i]]
+                } else {
+                    cur.append(all[i])
+                }
             }
         }
         groups.append(cur)
@@ -15794,8 +15829,9 @@ final class TrackStore {
             var t = Trip(startAt: g.first!.ts, endAt: g.last!.ts, km: 0,
                          movingSec: 0, avgKph: 0, maxKph: 0, pts: g)
             Self.fillTrip(&t)
-            // 里程 < 20 米（纯静止漂移）不算一趟
-            if t.km > 0.02 { out.append(t) }
+            // 原版连「原地没动 / 只挪个车」的点火都记一条（0KM），所以这里
+            // 不再按里程过滤，只丢掉「连一个有效点都没有」的空段。
+            out.append(t)
         }
         return out
     }
@@ -15863,7 +15899,7 @@ final class TrackStore {
         // 已经覆盖它，丢掉，否则会排到 1970 去。
         for p in local where p.ts > 0 { all.append(p) }
         for p in src {
-            all.append(Pt(lat: p.lat, lng: p.lng, ts: p.ts, kph: p.kph))
+            all.append(Pt(lat: p.lat, lng: p.lng, ts: p.ts, kph: p.kph, volt: p.volt))
         }
         all.sort { $0.ts < $1.ts }
 
@@ -15871,7 +15907,13 @@ final class TrackStore {
         out.reserveCapacity(all.count)
         for p in all {
             if let last = out.last, p.ts - last.ts < 8_000 {
-                if p.kph > last.kph { out[out.count - 1] = p }
+                // 服务端点带电压（能判断点火/熄火），本地点不带；带电压的优先保留，
+                // 否则速度取大的那个。
+                if last.volt <= 0, p.volt > 0 {
+                    out[out.count - 1] = p
+                } else if p.kph > last.kph {
+                    out[out.count - 1] = p
+                }
                 continue
             }
             out.append(p)
@@ -18167,10 +18209,15 @@ struct HistoryPage: View {
     }
 
     private func tripDurText(_ t: TrackStore.Trip) -> String {
-        var sec = t.movingSec
-        if sec <= 0 {
-            if t.startAt > 0, t.endAt > t.startAt { sec = (t.endAt - t.startAt) / 1000 }
-            else { return "--" }
+        // 原版「行驶时长」＝点火到熄火的完整时间（含等红灯停车），
+        // 所以优先用首末时间差；老数据没有时间戳再退回移动时长。
+        var sec: Int64 = 0
+        if t.startAt > 0, t.endAt > t.startAt {
+            sec = (t.endAt - t.startAt) / 1000
+        } else if t.movingSec > 0 {
+            sec = t.movingSec
+        } else {
+            return "--"
         }
         return String(sec / 60) + "分" + String(sec % 60) + "秒"
     }
