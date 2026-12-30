@@ -7153,7 +7153,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b23111"
+    static let buildTag = "b23112"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -8405,7 +8405,7 @@ final class AutoEngine: NSObject, ObservableObject {
                     self.acting = false
                     self.engineBusy = ""
                     self.log("✓ \(start ? "启动" : "熄火")成功（vst=" + c.vst + "）")
-                    self.noteEngineResult(start ? "✓ 启动成功 · 车辆已启动" : "✓ 熄火成功 · 车辆已下电")
+                    self.noteEngineResult(start ? "✓ 启动成功" : "✓ 熄火成功")
                     // 2.25：启动/熄火成功后立即触发一次判定，让自动开锁/锁车逻辑
                     // 马上响应新的车辆状态（启动后禁止自动锁、熄火后恢复正常判定），
                     // 不用等下一次蓝牙帧/定时器。
@@ -8418,7 +8418,7 @@ final class AutoEngine: NSObject, ObservableObject {
                 self.engineBusy = ""
                 self.log("✗ 指令受理了但车机没执行（30 秒内 vst 没变），"
                          + "先确认车在 P 档、手刹、车门关闭")
-                self.noteEngineResult(start ? "✗ 30 秒内没启动起来，查一下 P 档、手刹、车门" : "✗ 30 秒内没熄火，查一下车是否已停稳")
+                self.noteEngineResult(start ? "✗ 30秒未启动，查P挡手刹" : "✗ 30秒未熄火，查车停稳")
                 return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) {
@@ -14251,14 +14251,14 @@ struct LLBStatCell: View {
 
 /// 1.86：截图里另外那几项数据（52Car 车辆卡那批），单独拆成 8 格直接并进「车辆信息」卡，
 /// 不再单独做概况卡。顺序：续航里程 / 电量 / 上电状态 / 车门状态 / **车锁状态** /
-/// 昨日行驶里程 / 总里程 / 刷新时间。
+/// 昨日行驶里程 / 总里程 / 今日里程。
 ///
 /// 1.93：第 5 格由「车窗状态」换成「车锁状态」——车窗 16 个字段在这台车上恒 0
 ///（主驾开着也报 0，实测不可用），而 `doorLockStatus` 实测随落锁/解锁实时变化。
 /// 1.97：车窗字段与界面已彻底删除（不可用）；车门（第 4 格）实测开门报 1，保留。
 struct LLBExtraItem {
     let label: String
-    /// 0 续航 1 电量 2 上电 3 车门 4 车锁 5 昨日里程 6 总里程 7 刷新时间
+    /// 0 续航 1 电量 2 上电 3 车门 4 车锁 5 昨日里程 6 总里程 7 今日里程
     let kind: Int
 
     static let all: [LLBExtraItem] = [
@@ -14269,7 +14269,7 @@ struct LLBExtraItem {
         LLBExtraItem(label: "车锁状态", kind: 4),
         LLBExtraItem(label: "昨日行驶里程", kind: 5),
         LLBExtraItem(label: "总里程", kind: 6),
-        LLBExtraItem(label: "刷新时间", kind: 7)
+        LLBExtraItem(label: "今日里程", kind: 7)
     ]
 }
 
@@ -14277,7 +14277,7 @@ struct LLBExtraItem {
 ///
 /// 字段：续航 `leftMileage`、电量 `batterySoc`、上电 综合判定（电压 ≥100V / 电流 ≥1A / 充电标志；
 /// 1.93 起不再用 `accActPos`，实测那是油门踏板开度）、车门 `doorOpenStatus`、车锁 `doorLockStatus`、
-/// 昨日里程 `/car/yesterday/mileage` 的 `data.trip`、总里程 `mileage`、刷新时间 `collectTime` 的时分秒。
+/// 昨日里程 `/car/yesterday/mileage` 的 `data.trip`、总里程 `mileage`、今日里程 `Store.shared.llbEcoKm`（总里程当日增量）。
 struct LLBExtraCell: View {
     let item: LLBExtraItem
     let st: LLBStatus
@@ -14339,9 +14339,10 @@ struct LLBExtraCell: View {
             let t = LLBExtraCell.trimmed(st.mileage)
             return t.isEmpty ? "—" : LLBExtraCell.grouped(t)
         case 7:
-            let parts = st.collectTime.split(separator: " ")
-            if parts.count >= 2 { return String(parts[1]) }
-            return st.collectTime.isEmpty ? "—" : st.collectTime
+            // 2.38：今日里程（B 账号总里程的当日增量，App 已累计到 Store.shared.llbEcoKm）
+            let km = Double(Store.shared.llbEcoKm) ?? 0
+            if km <= 0 { return "—" }
+            return String(format: "%.1f", km)
         default:
             return "—"
         }
@@ -14351,7 +14352,7 @@ struct LLBExtraCell: View {
         let v = valueText
         if v == "—" { return "" }
         switch item.kind {
-        case 0, 5, 6: return "km"
+        case 0, 5, 6, 7: return "km"
         case 1: return "%"
         default: return ""
         }
