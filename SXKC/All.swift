@@ -7153,7 +7153,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b23112"
+    static let buildTag = "b23113"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -9862,7 +9862,6 @@ final class AutoEngine: NSObject, ObservableObject {
                         self.noteRefresh("✓ 位置已更新")
                         self.log("✓ 状态已刷新（等了 " + String(spent) + " 秒），位置时间 " + when)
                     } else {
-                        let when = CarAPI.fmt("HH:mm", Date(timeIntervalSince1970: Double(sdt)))
                         self.noteRefresh("✓ 车机在线，位置没变")
                         self.log("✓ 车机有回（等了 " + String(spent) + " 秒），位置没动，数据已是最新")
                     }
@@ -9872,7 +9871,6 @@ final class AutoEngine: NSObject, ObservableObject {
                 // 6 秒后还没等到变化：只要车机最近 4 分钟内报过，就已经是最新数据了
                 let ageSec = CarAPI.nowMs() / 1000 - sdt
                 if spent >= 6 && sdt > 0 && ageSec <= 240 {
-                    let when = CarAPI.fmt("HH:mm", Date(timeIntervalSince1970: Double(sdt)))
                     let mins = Int(max(0, ageSec) / 60)
                     self.noteRefresh("✓ 车机在线，位置没变")
                     self.log("✓ 车机在线（等了 " + String(spent) + " 秒），\(mins) 分钟前有上报，车停着位置不会变")
@@ -19020,7 +19018,7 @@ struct EnergyView: View {
 
     var body: some View {
         NavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     todayBlock
                     Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 18)
@@ -19036,7 +19034,7 @@ struct EnergyView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") { pm.wrappedValue.dismiss() }
                         .font(.system(size: 14))
                         .foregroundColor(UI.accent)
                 }
@@ -19059,7 +19057,7 @@ struct EnergyView: View {
         }
     }
 
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.presentationMode) private var pm
 
     private func openManualRecord() {
         manualDate = Date()
@@ -19380,7 +19378,7 @@ struct ChargeRecordDetailView: View {
 
     var body: some View {
         NavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 0) {
                     // 头部：充入度数
                     VStack(alignment: .leading, spacing: 6) {
@@ -19475,7 +19473,7 @@ struct ChargeRecordDetailView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("关闭") { dismiss() }
+                    Button("关闭") { pm.wrappedValue.dismiss() }
                         .font(.system(size: 14))
                         .foregroundColor(UI.accent)
                 }
@@ -19493,7 +19491,7 @@ struct ChargeRecordDetailView: View {
         }
     }
 
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.presentationMode) private var pm
 
     private func commit() {
         let v = Double(costInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
@@ -19594,7 +19592,7 @@ struct ChargeLocationMapView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("关闭") { dismiss() }
+                        Button("关闭") { pm.wrappedValue.dismiss() }
                             .font(.system(size: 14))
                             .foregroundColor(UI.accent)
                     }
@@ -19603,7 +19601,7 @@ struct ChargeLocationMapView: View {
         .navigationViewStyle(.stack)
     }
 
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.presentationMode) private var pm
 }
 
 /// 2.36：手动补录一次充电（冷启动漏记时的兜底）。
@@ -19619,7 +19617,7 @@ struct ManualRecordSheet: View {
 
     var body: some View {
         NavigationView {
-            ScrollView {
+            ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
                     // 日期
                     VStack(alignment: .leading, spacing: 8) {
@@ -19684,7 +19682,7 @@ struct ManualRecordSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("取消") { dismiss() }
+                    Button("取消") { pm.wrappedValue.dismiss() }
                         .font(.system(size: 14))
                         .foregroundColor(UI.dim)
                 }
@@ -19698,14 +19696,14 @@ struct ManualRecordSheet: View {
         .navigationViewStyle(.stack)
     }
 
-    @Environment(\.dismiss) private var dismiss
+    @Environment(\.presentationMode) private var pm
 
     private func commit() {
         guard let k = Double(kwh.trimmingCharacters(in: .whitespacesAndNewlines)), k > 0 else { return }
         let c = Double(cost.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         let ts = Int64(date.timeIntervalSince1970)
         llb.addChargeRecord(startAt: ts, gainedKwh: k, cost: c, lat: 0, lng: 0, place: "", chargeType: chargeType)
-        dismiss()
+        pm.wrappedValue.dismiss()
     }
 }
 
