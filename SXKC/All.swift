@@ -2295,6 +2295,9 @@ enum StoreKey {
     static let energyChargeDayCost = "energy_charge_day_cost"
     /// 2.35：充电记录（每次充电一条，JSON 数组，永久保留）
     static let chargeRecords = "charge_records"
+    /// 2.44：B 账号总里程表每日快照（yyyy-MM-dd → 当天总里程读数，JSON 数组，永久保留）。
+    /// 用于「里程看 B」：历史轨迹页某天的里程 = 相邻两天快照的差值。
+    static let mileageSnapshots = "mileage_snapshots"
 
     // MARK: 1.96 菱菱邦（B 账号）多账号槽位：账号一~账号四
 
@@ -2713,6 +2716,53 @@ final class Store {
         saveEnergyHistory(list)
     }
 
+    // MARK: - 2.44 B 账号总里程每日快照
+
+    /// 读总里程快照（按日期升序）。失败 / 空返回 []。
+    func loadMileageSnapshots() -> [MileageSnapshot] {
+        guard let s = d.string(forKey: StoreKey.mileageSnapshots),
+              let data = s.data(using: .utf8),
+              let list = try? JSONDecoder().decode([MileageSnapshot].self, from: data) else {
+            return []
+        }
+        return list.sorted { $0.day < $1.day }
+    }
+
+    /// 追加 / 更新某一天的总里程快照（同日覆盖成最新读数）。
+    func upsertMileageSnapshot(_ snap: MileageSnapshot) {
+        var list = loadMileageSnapshots()
+        list.removeAll { $0.day == snap.day }
+        list.append(snap)
+        var dict: [String: MileageSnapshot] = [:]
+        for e in list { dict[e.day] = e }
+        let sorted = dict.values.sorted { $0.day < $1.day }
+        if let data = try? JSONEncoder().encode(sorted),
+           let s = String(data: data, encoding: .utf8) {
+            d.set(s, forKey: StoreKey.mileageSnapshots)
+        }
+    }
+
+    /// 某一天的总里程表读数（公里）；没有快照返回 nil。
+    func mileageOdo(onDay day: String) -> Double? {
+        return loadMileageSnapshots().first(where: { $0.day == day })?.odo
+    }
+
+    /// 2.44：今日里程统一取数（公里）。
+    /// 优先「今天总里程快照 − 昨天快照」（跨天校准，不依赖 App 中间是否刷新），
+    /// 快照没凑齐（今天起才建档）退回 `llbEcoKm`（实时增量累加）。
+    /// 能耗面板、车辆信息页都用它，保证各处「今日里程」数字一致。
+    func todayMileageKm(now: Date = Date()) -> Double {
+        let cal = Calendar.current
+        let today = Diary.ymd(now)
+        let yesterday = Diary.ymd(cal.date(byAdding: .day, value: -1, to: now) ?? now)
+        if let cur = mileageOdo(onDay: today),
+           let prev = mileageOdo(onDay: yesterday) {
+            let diff = cur - prev
+            if diff >= 0 { return diff }
+        }
+        return Double(llbEcoKm) ?? 0
+    }
+
     /// 本次充电开始时的剩余度数锚点（kWh 字符串）
     var energyChargeStartKwh: String {
         get { return str(StoreKey.energyChargeStartKwh) }
@@ -2906,6 +2956,18 @@ struct EnergyDay: Codable, Identifiable, Equatable {
         guard km >= 0.1 && usedKwh > 0 else { return nil }
         return usedKwh / km * 100
     }
+}
+
+/// 2.44：B 账号总里程表每日快照。
+/// 每天把 B 账号（菱菱邦）下发的总里程表读数（`mileage`，整数公里）存一条，
+/// 同日覆盖成最新值。历史轨迹页用「相邻两天快照差值」还原某天跑了多远。
+struct MileageSnapshot: Codable, Identifiable, Equatable {
+    /// 日期 "yyyy-MM-dd"
+    var day: String
+    /// 当天最后一次看到的总里程表读数（公里，整数）
+    var odo: Double
+
+    var id: String { return day }
 }
 
 /// 2.35：一次充电记录（每次充电一条，永久保留）。
@@ -5998,10 +6060,17 @@ final class LLBStore: ObservableObject {
     private func handleMileageDiary(_ st: LLBStatus) {
         let store = Store.shared
         let day = Diary.ymd(Date())
+        let mile = st.mileage.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // 2.44：总里程表每日快照 —— 每次拿到 B 总里程就读一条（同日覆盖成最新），
+        // 历史轨迹页用「相邻两天快照差值」还原某天跑了多远。不依赖 trip 是否为空。
+        if let odo = Double(mile), odo > 0 {
+            store.upsertMileageSnapshot(MileageSnapshot(day: day, odo: odo))
+        }
+
         guard store.llbDiaryDay != day else { return }
         let trip = yesterdayTrip.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trip.isEmpty else { return }
-        let mile = st.mileage.trimmingCharacters(in: .whitespacesAndNewlines)
         var parts: [String] = ["昨日行驶 " + trip + " km"]
         if !mile.isEmpty { parts.append("总里程 " + LLBStore.groupedKm(mile) + " km") }
         AutoEngine.shared.log("· 车辆里程：" + parts.joined(separator: " · "))
@@ -14343,8 +14412,9 @@ struct LLBExtraCell: View {
             let t = LLBExtraCell.trimmed(st.mileage)
             return t.isEmpty ? "—" : LLBExtraCell.grouped(t)
         case 7:
-            // 2.38：今日里程（B 账号总里程的当日增量，App 已累计到 Store.shared.llbEcoKm）
-            let km = Double(Store.shared.llbEcoKm) ?? 0
+            // 2.44：今日里程统一走 Store.todayMileageKm()（快照差值优先、增量兜底），
+            // 和能耗面板 / 历史轨迹页口径一致。
+            let km = Store.shared.todayMileageKm()
             if km <= 0 { return "—" }
             return String(format: "%.1f", km)
         default:
@@ -17794,6 +17864,9 @@ struct HistoryPage: View {
 
     @EnvironmentObject var e: AutoEngine
 
+    // 2.44：里程数字统一看 B 账号（菱菱邦）里程表，路线回放才看 A 账号轨迹。
+    @ObservedObject private var llb = LLBStore.shared
+
     var carCoord: CLLocationCoordinate2D?
     var carTitle: String
     var onBack: () -> Void
@@ -17890,7 +17963,7 @@ struct HistoryPage: View {
                 Text(mpMonthDay(d.key))
                     .font(.system(size: 15, weight: on ? .semibold : .regular))
                     .foregroundColor(on ? UI.bad : UI.text)
-                Text(String(format: "%.2fKM", d.km))
+                Text(dayKmText(d))
                     .font(.system(size: 11))
                     .foregroundColor(on ? UI.bad : UI.dim)
             }
@@ -17962,7 +18035,7 @@ struct HistoryPage: View {
                         .foregroundColor(UI.dim)
                 }
 
-                // 第二行：四项小结
+                // 第二行：四项小结（里程走 B 里程表、给不出逐条就「—」，其余是回放属性）
                 HStack(spacing: 0) {
                     statCell("flag.fill", tripKmText(t), UI.text)
                     statCell("clock", tripDurText(t), UI.text)
@@ -18205,7 +18278,48 @@ struct HistoryPage: View {
     }
 
     private func tripKmText(_ t: TrackStore.Trip) -> String {
-        return String(format: "%.2fKM", t.km)
+        // 2.44：里程数字走 B 账号里程表。B 只给「昨天整天」一个值，
+        // 逐条行程给不出权威里程 → 显示「—」（路线仍可点开回放）。
+        return "—"
+    }
+
+    /// 日期页签上的「当天里程」。里程统一看 B 账号（菱菱邦）里程表：
+    ///  · 昨天 → 直接用 B 的「昨日里程」（`/car/yesterday/mileage`，最准）；
+    ///  · 更早 → 用「当天总里程快照 − 前一天快照」差值还原当天行驶里程；
+    ///  · 快照还没积累到（今天起才建档）→ 显示「—」。
+    private func dayKmText(_ d: TrackStore.Day) -> String {
+        let cal = Calendar.current
+        let yesterday = cal.date(byAdding: .day, value: -1, to: Date()) ?? Date()
+        let yesterdayKey = TrackStore.key(yesterday)
+
+        // 昨天：直接读 B 的昨日里程
+        if d.key == yesterdayKey {
+            let trip = llb.yesterdayTrip.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let n = Double(trip), n > 0 {
+                return String(format: "%.0fKM", n)
+            }
+            // 昨日里程接口没返回（B 未登录/无数据）→ 退回快照差值
+        }
+
+        // 其余天（含昨天兜底）：快照差值 = 当天总里程 − 前一天总里程
+        guard let curDate = Self.dayKeyDate(d.key) else { return "—" }
+        let curDay = Diary.ymd(curDate)
+        let prevDay = Diary.ymd(cal.date(byAdding: .day, value: -1, to: curDate) ?? curDate)
+        guard let curOdo = Store.shared.mileageOdo(onDay: curDay),
+              let prevOdo = Store.shared.mileageOdo(onDay: prevDay) else { return "—" }
+        let km = curOdo - prevOdo
+        // 总里程表不会倒退；出现负值（换车/重置）就当作无数据
+        guard km >= 0 else { return "—" }
+        return String(format: "%.0fKM", km)
+    }
+
+    /// "yyyyMMdd" → Date；解析失败返回 nil。
+    private static func dayKeyDate(_ key: String) -> Date? {
+        guard key.count == 8 else { return nil }
+        let f = DateFormatter()
+        f.dateFormat = "yyyyMMdd"
+        f.locale = Locale(identifier: "en_US_POSIX")
+        return f.date(from: key)
     }
 
     private func tripDurText(_ t: TrackStore.Trip) -> String {
@@ -19344,8 +19458,11 @@ struct EnergyView: View {
     }
 
     private var todayKm: String {
-        guard let t = today, t.km > 0 else { return "—" }
-        return String(format: "%.1f", t.km)
+        // 2.44：今日里程统一走 Store.todayMileageKm()（快照差值优先、增量兜底），
+        // 和车辆信息页 / 历史轨迹页口径一致。
+        let km = Store.shared.todayMileageKm()
+        guard km > 0 else { return "—" }
+        return String(format: "%.1f", km)
     }
     private var todayUsed: String {
         guard let t = today, t.usedKwh > 0 else { return "—" }
