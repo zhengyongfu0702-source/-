@@ -7153,7 +7153,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b23114"
+    static let buildTag = "b23115"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -18984,13 +18984,10 @@ struct EnergyView: View {
 
     /// 手动填写费用弹层
     @State private var showCostInput = false
-    @State private var costInput = ""
     /// 汇总区间：周 / 月 / 年 / 全部
     @State private var span: Span = .week
     /// 2.35：正在查看详情的充电记录
     @State private var selectedRecord: ChargeRecord?
-    /// 2.35：详情页里填该条记录费用的输入
-    @State private var recordCostInput = ""
     /// 2.36：补录充电的弹层与输入
     @State private var showManualRecord = false
     @State private var manualDate = Date()
@@ -19039,13 +19036,15 @@ struct EnergyView: View {
             )
         }
         .navigationViewStyle(.stack)
-        .alert("填写充电费用", isPresented: $showCostInput) {
-            TextField("本次充电花了多少钱（元）", text: $costInput)
-                .keyboardType(.decimalPad)
-            Button("记入", action: commitCost)
-            Button("取消", role: .cancel) { costInput = "" }
-        } message: {
-            Text("费用会累加进「今天」的充电费用，跨天自动清零。填错请直接再填一次负数金额即可扣减。")
+        .sheet(isPresented: $showCostInput) {
+            CostInputSheet(title: "填写充电费用",
+                           placeholder: "本次充电花了多少钱（元）",
+                           hint: "费用会累加进「今天」的充电费用，跨天自动清零。填错请直接再填一次负数金额即可扣减。",
+                           okTitle: "记入") { value in
+                if value != 0 {
+                    llb.addChargedCost(value)
+                }
+            }
         }
         .sheet(item: $selectedRecord) { rec in
             ChargeRecordDetailView(record: rec, llb: llb)
@@ -19064,14 +19063,6 @@ struct EnergyView: View {
         showManualRecord = true
     }
 
-    private func commitCost() {
-        let v = Double(costInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        costInput = ""
-        if v != 0 {
-            llb.addChargedCost(v)
-        }
-    }
-
     // MARK: 今日
 
     private var todayBlock: some View {
@@ -19084,7 +19075,7 @@ struct EnergyView: View {
                     .font(.system(size: 12))
                     .foregroundColor(UI.dim)
                 Spacer()
-                Button(action: { costInput = ""; showCostInput = true }) {
+                Button(action: { showCostInput = true }) {
                     HStack(spacing: 4) {
                         Image(systemName: "yensign.circle.fill")
                             .font(.system(size: 14))
@@ -19364,7 +19355,6 @@ struct ChargeRecordDetailView: View {
     let record: ChargeRecord
     @ObservedObject var llb: LLBStore
 
-    @State private var costInput = ""
     @State private var showCost = false
     /// 2.35：点小地图弹全屏地图
     @State private var showMap = false
@@ -19425,7 +19415,7 @@ struct ChargeRecordDetailView: View {
                                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                                         .stroke(UI.line, lineWidth: 1)
                                 )
-                                .overlay(alignment: .bottomTrailing) {
+                                .overlay(
                                     HStack(spacing: 3) {
                                         Image(systemName: "map.fill")
                                             .font(.system(size: 11))
@@ -19437,8 +19427,9 @@ struct ChargeRecordDetailView: View {
                                     .padding(.vertical, 5)
                                     .background(Color.black.opacity(0.55))
                                     .clipShape(Capsule())
-                                    .padding(8)
-                                }
+                                    .padding(8),
+                                    alignment: .bottomTrailing
+                                )
                         }
                         .buttonStyle(.plain)
                         .padding(.vertical, 8)
@@ -19447,7 +19438,7 @@ struct ChargeRecordDetailView: View {
                     Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 18)
 
                     // 费用操作
-                    Button(action: { costInput = String(format: "%.2f", latest.cost); showCost = true }) {
+                    Button(action: { showCost = true }) {
                         HStack {
                             Image(systemName: "yensign.circle.fill")
                             Text(latest.cost > 0 ? "修改费用" : "填写费用")
@@ -19476,11 +19467,16 @@ struct ChargeRecordDetailView: View {
             )
         }
         .navigationViewStyle(.stack)
-        .alert("填写充电费用", isPresented: $showCost) {
-            TextField("本次充电花了多少钱（元）", text: $costInput)
-                .keyboardType(.decimalPad)
-            Button("保存") { commit() }
-            Button("取消", role: .cancel) {}
+        .sheet(isPresented: $showCost) {
+            CostInputSheet(title: "填写充电费用",
+                           placeholder: "本次充电花了多少钱（元）",
+                           hint: "修改后立即更新该条记录的充电费用与单价。",
+                           okTitle: "保存",
+                           initialValue: latest.cost) { value in
+                if value >= 0 {
+                    llb.setChargeCost(recordId: record.id, cost: value)
+                }
+            }
         }
         .fullScreenCover(isPresented: $showMap) {
             ChargeLocationMapView(lat: latest.lat, lng: latest.lng, place: latest.place)
@@ -19488,13 +19484,6 @@ struct ChargeRecordDetailView: View {
     }
 
     @Environment(\.presentationMode) private var pm
-
-    private func commit() {
-        let v = Double(costInput.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
-        if v >= 0 {
-            llb.setChargeCost(recordId: record.id, cost: v)
-        }
-    }
 
     /// 2.37：充电方式切换行（快充 / 慢充）
     private var chargeTypeRow: some View {
@@ -19591,6 +19580,62 @@ struct ChargeLocationMapView: View {
                         .font(.system(size: 14))
                         .foregroundColor(UI.accent)
                 )
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    @Environment(\.presentationMode) private var pm
+}
+
+/// 2.38：填写/修改充电费用的轻量输入弹层（iOS 14 兼容，替代带 TextField 的 alert）。
+struct CostInputSheet: View {
+    let title: String
+    let placeholder: String
+    let hint: String
+    let okTitle: String
+    var initialValue: Double = 0
+    let onCommit: (Double) -> Void
+
+    @State private var text = ""
+
+    var body: some View {
+        NavigationView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text(hint)
+                    .font(.system(size: 13))
+                    .foregroundColor(UI.dim)
+                TextField(placeholder, text: $text)
+                    .keyboardType(.decimalPad)
+                    .padding(12)
+                    .background(UI.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UI.line, lineWidth: 1))
+                Spacer()
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 18)
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarItems(
+                leading:
+                    Button("取消") { pm.wrappedValue.dismiss() }
+                        .font(.system(size: 14))
+                        .foregroundColor(UI.dim),
+                trailing:
+                    Button(okTitle) {
+                        let v = Double(text.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+                        onCommit(v)
+                        pm.wrappedValue.dismiss()
+                    }
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(UI.accent)
+            )
+            .onAppear {
+                if initialValue > 0 {
+                    text = String(format: "%.2f", initialValue)
+                }
+            }
         }
         .navigationViewStyle(.stack)
     }
