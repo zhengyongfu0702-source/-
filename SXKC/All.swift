@@ -7153,7 +7153,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b23113"
+    static let buildTag = "b23114"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -19032,13 +19032,11 @@ struct EnergyView: View {
             .background(UI.bg.ignoresSafeArea())
             .navigationTitle("能耗统计")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("关闭") { pm.wrappedValue.dismiss() }
-                        .font(.system(size: 14))
-                        .foregroundColor(UI.accent)
-                }
-            }
+            .navigationBarItems(trailing:
+                Button("关闭") { pm.wrappedValue.dismiss() }
+                    .font(.system(size: 14))
+                    .foregroundColor(UI.accent)
+            )
         }
         .navigationViewStyle(.stack)
         .alert("填写充电费用", isPresented: $showCostInput) {
@@ -19471,13 +19469,11 @@ struct ChargeRecordDetailView: View {
             .background(UI.bg.ignoresSafeArea())
             .navigationTitle("充电记录")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("关闭") { pm.wrappedValue.dismiss() }
-                        .font(.system(size: 14))
-                        .foregroundColor(UI.accent)
-                }
-            }
+            .navigationBarItems(trailing:
+                Button("关闭") { pm.wrappedValue.dismiss() }
+                    .font(.system(size: 14))
+                    .foregroundColor(UI.accent)
+            )
         }
         .navigationViewStyle(.stack)
         .alert("填写充电费用", isPresented: $showCost) {
@@ -19590,13 +19586,11 @@ struct ChargeLocationMapView: View {
                 .ignoresSafeArea()
                 .navigationTitle(place.isEmpty ? "充电位置" : place)
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .navigationBarTrailing) {
-                        Button("关闭") { pm.wrappedValue.dismiss() }
-                            .font(.system(size: 14))
-                            .foregroundColor(UI.accent)
-                    }
-                }
+                .navigationBarItems(trailing:
+                    Button("关闭") { pm.wrappedValue.dismiss() }
+                        .font(.system(size: 14))
+                        .foregroundColor(UI.accent)
+                )
         }
         .navigationViewStyle(.stack)
     }
@@ -19680,18 +19674,16 @@ struct ManualRecordSheet: View {
             .background(UI.bg.ignoresSafeArea())
             .navigationTitle("补录充电")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarLeading) {
+            .navigationBarItems(
+                leading:
                     Button("取消") { pm.wrappedValue.dismiss() }
                         .font(.system(size: 14))
-                        .foregroundColor(UI.dim)
-                }
-                ToolbarItem(placement: .navigationBarTrailing) {
+                        .foregroundColor(UI.dim),
+                trailing:
                     Button("保存") { commit() }
                         .font(.system(size: 14, weight: .medium))
                         .foregroundColor(UI.accent)
-                }
-            }
+            )
         }
         .navigationViewStyle(.stack)
     }
