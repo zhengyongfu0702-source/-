@@ -7330,7 +7330,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2312a"
+    static let buildTag = "b2312b"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -7353,7 +7353,19 @@ final class AutoEngine: NSObject, ObservableObject {
     @Published var car: CarAPI.Car?
     @Published var signedIn = false
     @Published var devName = ""
-    @Published var lastResult = ""
+    /// 操作结果提醒（开锁/锁车/启动/熄火 的成功或失败）。
+    /// 2.48：统一 3 秒后自动清空 —— 以前「✓ 锁车成功」会一直挂着，
+    /// 只有启动/熄火那条走 25 秒、刷新结论走 90 秒，停留时长各不一致。
+    @Published var lastResult = "" {
+        didSet {
+            guard !lastResult.isEmpty else { return }
+            let s = lastResult
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self = self else { return }
+                if self.lastResult == s { self.lastResult = "" }
+            }
+        }
+    }
     /// 1.48：远程启动/熄火进行中的标记，空串表示空闲，"start"/"stop" 表示正在等车机执行。
     /// 单独开一个而不是复用 `acting`：`acting` 也管锁车/开锁，界面上要显示的是
     /// 「按钮现在能不能点、点的是哪一条」，不能拿一个混着用的布尔值猜。
@@ -7369,7 +7381,16 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 用户只能盯着没变的数字猜「到底刷没刷」。现在这里写成一句话：
     /// 「✓ 位置已更新到 23:12」「✓ 车机在线（2 分钟前有上报），位置没变」
     /// 「✗ 车机没响应 · 最后上报 18:34（4 小时前）」。
-    @Published var refreshNote = ""
+    @Published var refreshNote = "" {
+        didSet {
+            guard !refreshNote.isEmpty else { return }
+            let s = refreshNote
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                guard let self = self else { return }
+                if self.refreshNote == s { self.refreshNote = "" }
+            }
+        }
+    }
     /// 打码后的当前账号，界面上显示「你登的是谁」
     @Published var accountText = ""
 
@@ -8604,15 +8625,9 @@ final class AutoEngine: NSObject, ObservableObject {
         }
     }
 
-    /// 写一条启动/熄火的结果，25 秒后自动清掉。
-    /// 以前 `lastResult` 只写不清 —— 半夜启动过一次，第二天早上打开 App
-    /// 卡片上还挂着「启动成功」，很容易被当成当前状态。
+    /// 写一条启动/熄火的结果（2.48：清空统一交给 lastResult 的 didSet，3 秒）。
     private func noteEngineResult(_ s: String) {
         lastResult = s
-        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
-            guard let self = self else { return }
-            if self.lastResult == s { self.lastResult = "" }
-        }
     }
 
     /// 蓝牙断开的那一刻。用户选的策略是「断开立刻锁」，但只对"本次到访确实开过锁"生效，
@@ -10004,14 +10019,9 @@ final class AutoEngine: NSObject, ObservableObject {
         }
     }
 
-    /// 写一句刷新结论，90 秒后自动清掉 —— 否则半天后再看卡片，
-    /// 还挂着「✓ 车机在线（22:58 有上报）」这种早过期的结论。
+    /// 写一句刷新结论（2.48：清空统一交给 refreshNote 的 didSet，3 秒）。
     private func noteRefresh(_ s: String) {
         refreshNote = s
-        DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
-            guard let self = self else { return }
-            if self.refreshNote == s { self.refreshNote = "" }
-        }
     }
 
     /// 等车机把新数据报上来。
@@ -18134,7 +18144,7 @@ struct HistoryPage: View {
                     if mapMode {
                         ScrollView {
                             VStack(spacing: 12) {
-                                mapBox
+                                mapBox()
                                 footNote
                             }
                             .padding(14)
