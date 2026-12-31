@@ -6204,6 +6204,19 @@ final class LLBStore: ObservableObject {
             Notify.shared.chargeEvent(title: "开始充电",
                                       body: "当前电量 \(socLabel)，车辆已开始给动力电池充电")
             AutoEngine.shared.log("· 充电开始 · 电量 \(socLabel)")
+        } else if now && chargeStartAt == 0 {
+            // 2.53：冷启动 / 状态残留时已在充电（prev 不是 false，没走上面的翻转分支），
+            // 补一个充电锚点。否则结束充电时 finishChargeRecord 因 chargeStartAt==0 直接
+            // return，这条充电记录就永远丢掉了（充电度数统计却正常，造成「统计有数、记录为空」）。
+            if store.energyChargeStartKwh.isEmpty {
+                store.energyChargeStartKwh = st.remainingEnergy.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            chargeStartAt = Int64(Date().timeIntervalSince1970)
+            chargeStartKwh = Double(store.energyChargeStartKwh) ?? 0
+            chargeStartLat = Double(st.lat.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            chargeStartLng = Double(st.lng.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            startChargeRecord()
+            AutoEngine.shared.log("· 充电记录补锚点 · 起始 %.2f 度", chargeStartKwh)
         }
         // 结束 / 充满
         if !now && prev == true {
@@ -6415,6 +6428,15 @@ final class LLBStore: ObservableObject {
             chargeRecords = list
             AutoEngine.shared.log(String(format: "· 充电记录费用 ¥%.2f", max(0, cost)))
         }
+    }
+
+    /// 2.53：删除某条充电记录（补错 / 重复时用）。
+    func deleteChargeRecord(recordId: String) {
+        var list = Store.shared.loadChargeRecords()
+        list.removeAll { $0.id == recordId }
+        Store.shared.saveChargeRecords(list)
+        chargeRecords = list
+        AutoEngine.shared.log("· 充电记录已删除 · id \(recordId)")
     }
 
     /// 2.36：手动补录一次充电（冷启动没采到读数时的兜底）。
@@ -20642,6 +20664,8 @@ struct ChargeRecordDetailView: View {
     @State private var showCost = false
     /// 2.35：点小地图弹全屏地图
     @State private var showMap = false
+    /// 2.53：删除确认弹窗
+    @State private var showDeleteConfirm = false
 
     /// 实时取最新记录（费用改后立刻刷新显示）
     private var latest: ChargeRecord {
@@ -20737,6 +20761,24 @@ struct ChargeRecordDetailView: View {
                         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(UI.line, lineWidth: 1))
                     }
                     .buttonStyle(.plain)
+
+                    // 2.53：删除这条记录（补错 / 重复时用）
+                    Button(action: { showDeleteConfirm = true }) {
+                        HStack {
+                            Image(systemName: "trash")
+                            Text("删除这条记录")
+                                .font(.system(size: 15, weight: .medium))
+                            Spacer()
+                        }
+                        .foregroundColor(UI.bad)
+                        .padding(16)
+                        .frame(maxWidth: .infinity)
+                        .background(UI.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(UI.line, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .padding(.top, 10)
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 30)
@@ -20764,6 +20806,17 @@ struct ChargeRecordDetailView: View {
         }
         .fullScreenCover(isPresented: $showMap) {
             ChargeLocationMapView(lat: latest.lat, lng: latest.lng, place: latest.place)
+        }
+        .alert(isPresented: $showDeleteConfirm) {
+            Alert(
+                title: Text("删除这条充电记录？"),
+                message: Text("删除后不可恢复。"),
+                primaryButton: .destructive(Text("删除")) {
+                    llb.deleteChargeRecord(recordId: record.id)
+                    pm.wrappedValue.dismiss()
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
         }
     }
 
