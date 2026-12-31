@@ -2298,6 +2298,12 @@ enum StoreKey {
     /// 2.44：B 账号总里程表每日快照（yyyy-MM-dd → 当天总里程读数，JSON 数组，永久保留）。
     /// 用于「里程看 B」：历史轨迹页某天的里程 = 相邻两天快照的差值。
     static let mileageSnapshots = "mileage_snapshots"
+    /// 2.48：小时级能耗采样点（时间戳 + 剩余度数 + 总里程，JSON 数组）。
+    /// 用于「自定义时段」查询——按天归档丢掉了小时维度，这里另存一份原始读数序列，
+    /// 节流（约 10 分钟一条）防膨胀，永久保留但可被清理逻辑截断。
+    static let energySamples = "energy_samples"
+    /// 2.50：车辆保养记录（每次保养一条，JSON 数组，永久保留）
+    static let maintenanceRecords = "maintenance_records"
 
     // MARK: 1.96 菱菱邦（B 账号）多账号槽位：账号一~账号四
 
@@ -2747,6 +2753,51 @@ final class Store {
         return loadMileageSnapshots().first(where: { $0.day == day })?.odo
     }
 
+    // MARK: - 2.48 小时级能耗采样点（自定义时段查询）
+
+    /// 读能耗采样点（按时间升序）。失败 / 空返回 []。
+    func loadEnergySamples() -> [EnergySample] {
+        guard let s = d.string(forKey: StoreKey.energySamples),
+              let data = s.data(using: .utf8),
+              let list = try? JSONDecoder().decode([EnergySample].self, from: data) else {
+            return []
+        }
+        return list.sorted { $0.ts < $1.ts }
+    }
+
+    /// 追加一条能耗采样点（带节流：与上一条间隔 < 10 分钟则跳过）。
+    /// 保留最近 90 天，更早的截断，防无限膨胀。
+    func appendEnergySample(kwh: Double, odo: Double, now: Date = Date()) {
+        var list = loadEnergySamples()
+        let ts = Int64(now.timeIntervalSince1970)
+        if let last = list.last, ts - last.ts < 600 { return }
+        list.append(EnergySample(ts: ts, kwh: kwh, odo: odo))
+        // 只保留 90 天
+        let cutoff = ts - Int64(90 * 86400)
+        list = list.filter { $0.ts >= cutoff }
+        if let data = try? JSONEncoder().encode(list),
+           let s = String(data: data, encoding: .utf8) {
+            d.set(s, forKey: StoreKey.energySamples)
+        }
+    }
+
+    /// 2.50：追加一条完整车辆状态快照（含能耗 + 电压/电流/SOC/温度/充电/锁/上电/坐标）。
+    /// 与 `appendEnergySample` 共用同一存储键与节流（10 分钟一条、保留 90 天），
+    /// 旧数据（只有能耗三字段）会被新快照覆盖成完整字段。
+    func appendStatusSample(_ s: EnergySample, now: Date = Date()) {
+        var list = loadEnergySamples()
+        let ts = Int64(now.timeIntervalSince1970)
+        if let last = list.last, ts - last.ts < 600 { return }
+        list.append(s)
+        // 只保留 90 天
+        let cutoff = ts - Int64(90 * 86400)
+        list = list.filter { $0.ts >= cutoff }
+        if let data = try? JSONEncoder().encode(list),
+           let str = String(data: data, encoding: .utf8) {
+            d.set(str, forKey: StoreKey.energySamples)
+        }
+    }
+
     /// 2.44：今日里程统一取数（公里）。
     /// 优先「今天总里程快照 − 昨天快照」（跨天校准，不依赖 App 中间是否刷新），
     /// 快照没凑齐（今天起才建档）退回 `llbEcoKm`（实时增量累加）。
@@ -2814,6 +2865,42 @@ final class Store {
         list.removeAll { $0.id == rec.id }
         list.append(rec)
         saveChargeRecords(list)
+    }
+
+    // MARK: - 2.50 车辆保养记录（每次保养一条）
+
+    /// 读保养记录（按日期升序）。失败 / 空返回 []。
+    func loadMaintenanceRecords() -> [MaintenanceRecord] {
+        guard let s = d.string(forKey: StoreKey.maintenanceRecords),
+              let data = s.data(using: .utf8),
+              let list = try? JSONDecoder().decode([MaintenanceRecord].self, from: data) else {
+            return []
+        }
+        return list.sorted { $0.dateAt < $1.dateAt }
+    }
+
+    /// 写保养记录（按日期升序后落盘）
+    func saveMaintenanceRecords(_ list: [MaintenanceRecord]) {
+        let sorted = list.sorted { $0.dateAt < $1.dateAt }
+        if let data = try? JSONEncoder().encode(sorted),
+           let s = String(data: data, encoding: .utf8) {
+            d.set(s, forKey: StoreKey.maintenanceRecords)
+        }
+    }
+
+    /// 追加 / 更新一条保养记录（按 id 去重）
+    func upsertMaintenanceRecord(_ rec: MaintenanceRecord) {
+        var list = loadMaintenanceRecords()
+        list.removeAll { $0.id == rec.id }
+        list.append(rec)
+        saveMaintenanceRecords(list)
+    }
+
+    /// 删除一条保养记录（按 id）
+    func deleteMaintenanceRecord(id: String) {
+        var list = loadMaintenanceRecords()
+        list.removeAll { $0.id == id }
+        saveMaintenanceRecords(list)
     }
 
     // MARK: - 1.96 菱菱邦多账号槽
@@ -2970,6 +3057,92 @@ struct MileageSnapshot: Codable, Identifiable, Equatable {
     var id: String { return day }
 }
 
+/// 2.48：一条小时级能耗采样点。原始读数序列，用于「自定义时段」查询。
+/// 每次刷新若与上一条间隔 ≥ 节流阈值（10 分钟）就追加一条，避免随轮询无限膨胀。
+///
+/// 2.50：扩展成「车辆状态快照」—— 除能耗（剩余度数/里程）外，再加电压/电流/SOC/
+/// 续航/电池电机温度/充电/锁态/上电/坐标，供「车辆状态历史」长期本地保存。
+/// 新增字段全部给默认值 + 自定义解码兜底，旧数据（只有 ts/kwh/odo）也能正常读。
+struct EnergySample: Codable, Identifiable, Equatable {
+    /// 采样时刻（秒级时间戳）
+    var ts: Int64
+    /// 剩余电量度数（kWh，车机 leftBatteryPower）
+    var kwh: Double
+    /// 总里程表读数（公里）
+    var odo: Double
+    /// 2.50：动力电池电压（V）
+    var voltage: Double = 0
+    /// 2.50：电流（A，充电为负、放电为正）
+    var current: Double = 0
+    /// 2.50：电量百分比 SOC（0~100）
+    var soc: Double = 0
+    /// 2.50：续航（公里）
+    var range: Double = 0
+    /// 2.50：电池温度（℃）
+    var batteryTemp: Double = 0
+    /// 2.50：电机温度（℃）
+    var motorTemp: Double = 0
+    /// 2.50：是否充电中
+    var charging: Bool = false
+    /// 2.50：是否已上电（行驶/READY）
+    var powered: Bool = false
+    /// 2.50：是否已锁车（nil = 读不到）
+    var locked: Bool? = nil
+    /// 2.50：车辆坐标（WGS-84）
+    var lat: Double = 0
+    var lng: Double = 0
+
+    var id: Int64 { return ts }
+
+    /// 自定义解码：2.50 之前的老数据只有 ts/kwh/odo 三个字段，其余走默认值。
+    enum CodingKeys: String, CodingKey {
+        case ts, kwh, odo, voltage, current, soc, range
+        case batteryTemp, motorTemp, charging, powered, locked, lat, lng
+    }
+
+    init(ts: Int64, kwh: Double, odo: Double) {
+        self.ts = ts
+        self.kwh = kwh
+        self.odo = odo
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ts = try c.decode(Int64.self, forKey: .ts)
+        kwh = try c.decodeIfPresent(Double.self, forKey: .kwh) ?? 0
+        odo = try c.decodeIfPresent(Double.self, forKey: .odo) ?? 0
+        voltage = try c.decodeIfPresent(Double.self, forKey: .voltage) ?? 0
+        current = try c.decodeIfPresent(Double.self, forKey: .current) ?? 0
+        soc = try c.decodeIfPresent(Double.self, forKey: .soc) ?? 0
+        range = try c.decodeIfPresent(Double.self, forKey: .range) ?? 0
+        batteryTemp = try c.decodeIfPresent(Double.self, forKey: .batteryTemp) ?? 0
+        motorTemp = try c.decodeIfPresent(Double.self, forKey: .motorTemp) ?? 0
+        charging = try c.decodeIfPresent(Bool.self, forKey: .charging) ?? false
+        powered = try c.decodeIfPresent(Bool.self, forKey: .powered) ?? false
+        locked = try c.decodeIfPresent(Bool.self, forKey: .locked)
+        lat = try c.decodeIfPresent(Double.self, forKey: .lat) ?? 0
+        lng = try c.decodeIfPresent(Double.self, forKey: .lng) ?? 0
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(ts, forKey: .ts)
+        try c.encode(kwh, forKey: .kwh)
+        try c.encode(odo, forKey: .odo)
+        try c.encode(voltage, forKey: .voltage)
+        try c.encode(current, forKey: .current)
+        try c.encode(soc, forKey: .soc)
+        try c.encode(range, forKey: .range)
+        try c.encode(batteryTemp, forKey: .batteryTemp)
+        try c.encode(motorTemp, forKey: .motorTemp)
+        try c.encode(charging, forKey: .charging)
+        try c.encode(powered, forKey: .powered)
+        try c.encodeIfPresent(locked, forKey: .locked)
+        try c.encode(lat, forKey: .lat)
+        try c.encode(lng, forKey: .lng)
+    }
+}
+
 /// 2.35：一次充电记录（每次充电一条，永久保留）。
 /// 充电开始时记锚点（时间 / 剩余度数 / 车机坐标），结束时算出充入度数并落盘，
 /// 位置由车机坐标反查地名（高德 regeo），费用由用户手动按次填写。
@@ -3066,6 +3239,9 @@ struct ChargeRecord: Codable, Identifiable, Equatable {
     /// 2.37：充电方式文案
     var chargeTypeText: String { return chargeType == 1 ? "快充" : "慢充" }
 
+    /// 2.48：是否仍在充电（endAt == 0 表示插枪后还没结束）。
+    var isInProgress: Bool { return endAt <= 0 }
+
     /// 2.37：充电耗时（秒）。没结束时间或异常时返回 0。
     var durationSec: Int64 {
         guard endAt > startAt else { return 0 }
@@ -3082,6 +3258,64 @@ struct ChargeRecord: Codable, Identifiable, Equatable {
         let m = mins % 60
         if h > 0 { return m > 0 ? "\(h)小时\(m)分" : "\(h)小时" }
         return "\(m)分钟"
+    }
+}
+
+/// 2.50：一条车辆保养记录（每次保养一条，永久保留，全部手动填写）。
+/// 里程、保养项目、费用均由用户手动录入；可选记「下次保养里程」做提醒。
+struct MaintenanceRecord: Codable, Identifiable, Equatable {
+    /// 唯一 id：记录创建时刻（秒级时间戳字符串）
+    var id: String
+    /// 保养日期（秒级时间戳）
+    var dateAt: Int64
+    /// 保养时的总里程（公里，手动填）
+    var odo: Double
+    /// 保养项目列表（可预设勾选 + 自定义文字）
+    var items: [String]
+    /// 保养费用（元，选填，0 = 没填）
+    var cost: Double
+    /// 下次建议保养里程（公里，选填，0 = 没填）
+    var nextOdo: Double
+    /// 备注（选填）
+    var note: String
+
+    /// JSON 键（与字段同名）
+    enum CodingKeys: String, CodingKey {
+        case id, dateAt, odo, items, cost, nextOdo, note
+    }
+
+    init(id: String, dateAt: Int64, odo: Double, items: [String],
+         cost: Double = 0, nextOdo: Double = 0, note: String = "") {
+        self.id = id
+        self.dateAt = dateAt
+        self.odo = odo
+        self.items = items
+        self.cost = cost
+        self.nextOdo = nextOdo
+        self.note = note
+    }
+
+    /// 自定义解码：向后兼容（旧数据缺字段时给默认值）
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        dateAt = try c.decodeIfPresent(Int64.self, forKey: .dateAt) ?? 0
+        odo = try c.decodeIfPresent(Double.self, forKey: .odo) ?? 0
+        items = try c.decodeIfPresent([String].self, forKey: .items) ?? []
+        cost = try c.decodeIfPresent(Double.self, forKey: .cost) ?? 0
+        nextOdo = try c.decodeIfPresent(Double.self, forKey: .nextOdo) ?? 0
+        note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(dateAt, forKey: .dateAt)
+        try c.encode(odo, forKey: .odo)
+        try c.encode(items, forKey: .items)
+        try c.encode(cost, forKey: .cost)
+        try c.encode(nextOdo, forKey: .nextOdo)
+        try c.encode(note, forKey: .note)
     }
 }
 
@@ -5964,6 +6198,9 @@ final class LLBStore: ObservableObject {
             chargeStartKwh = Double(st.remainingEnergy.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             chargeStartLat = Double(st.lat.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             chargeStartLng = Double(st.lng.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            // 2.48：插枪开始充电就立刻落盘一条「进行中」记录（endAt=0），
+            // 用户边充边能在充电记录列表里看到这一条，不再等拔枪才出现。
+            startChargeRecord()
             Notify.shared.chargeEvent(title: "开始充电",
                                       body: "当前电量 \(socLabel)，车辆已开始给动力电池充电")
             AutoEngine.shared.log("· 充电开始 · 电量 \(socLabel)")
@@ -6056,30 +6293,70 @@ final class LLBStore: ObservableObject {
 
     // MARK: - 2.35 充电记录（每次充电一条）
 
-    /// 充电结束时落盘一条记录，并按车机坐标反查地名。
-    /// 只有真的采到「开始读数」时才有意义（chargeStartKwh > 0 或 startKwh 有值）。
+    /// 2.48：插枪开始充电时立刻落盘一条「进行中」记录（endAt=0），
+    /// 让用户在充电过程中就能在充电记录列表看到这一条，不再等拔枪才出现。
+    /// 只记「开始时刻 / 开始剩余度数 / 坐标」；结束读数、充入度数、结束时刻由结束时的
+    /// `finishChargeRecord` 回填。
+    private func startChargeRecord() {
+        guard chargeStartAt > 0 else { return }
+        let rec = ChargeRecord(id: String(chargeStartAt),
+                               startAt: chargeStartAt,
+                               endAt: 0,            // 0 = 还在充
+                               startKwh: chargeStartKwh,
+                               endKwh: 0,
+                               gainedKwh: 0,
+                               cost: 0,
+                               lat: chargeStartLat, lng: chargeStartLng,
+                               place: "",
+                               chargeType: 0)
+        Store.shared.upsertChargeRecord(rec)
+        chargeRecords = Store.shared.loadChargeRecords()
+        AutoEngine.shared.log(String(format: "· 充电记录已开 · 起始 %.2f 度", chargeStartKwh))
+    }
+
+    /// 充电结束时回填「进行中」记录（结束读数 / 充入度数 / 结束时刻），并按车机坐标反查地名。
+    /// 若开始那帧没落盘（冷启动时已在充电、prev==nil 没触发 startChargeRecord），则退回直接新建一条。
     private func finishChargeRecord(startKwh: Double, endKwh: Double, gained: Double,
                                     lat: Double, lng: Double) {
         guard chargeStartAt > 0 else { return }
         let endAt = Int64(Date().timeIntervalSince1970)
         // 2.37：按平均功率自动判快慢充（充入度数 ÷ 时长），阈值 20kW
         let type = chargeType(byPowerOf: gained, from: chargeStartAt, to: endAt)
-        let rec = ChargeRecord(id: String(chargeStartAt),
-                               startAt: chargeStartAt,
-                               endAt: endAt,
-                               startKwh: startKwh,
-                               endKwh: endKwh,
-                               gainedKwh: gained,
-                               cost: 0,
-                               lat: lat, lng: lng,
-                               place: "",
-                               chargeType: type)
-        Store.shared.upsertChargeRecord(rec)
-        chargeRecords = Store.shared.loadChargeRecords()
-        AutoEngine.shared.log(String(format: "· 充电记录已存 · 充入 %.2f 度（%.2f→%.2f）· %@",
-                                     gained, startKwh, endKwh, type == 1 ? "快充" : "慢充"))
-        // 反查地名（有坐标才查）
-        resolveChargePlace(recordId: rec.id, lat: lat, lng: lng)
+        let id = String(chargeStartAt)
+
+        var list = Store.shared.loadChargeRecords()
+        if let i = list.firstIndex(where: { $0.id == id }) {
+            // 已有「进行中」记录，回填结束信息（保留用户可能已填的费用与充电方式）
+            list[i].endAt = endAt
+            list[i].endKwh = endKwh
+            list[i].gainedKwh = gained
+            if list[i].chargeType == 0 && type == 1 {
+                list[i].chargeType = 1
+            }
+            Store.shared.saveChargeRecords(list)
+            chargeRecords = list
+            AutoEngine.shared.log(String(format: "· 充电记录已存 · 充入 %.2f 度（%.2f→%.2f）· %@",
+                                         gained, startKwh, endKwh, type == 1 ? "快充" : "慢充"))
+            // 反查地名（有坐标才查）
+            resolveChargePlace(recordId: id, lat: lat, lng: lng)
+        } else {
+            // 兜底：开始帧没落盘（冷启动已在充电），直接新建完整记录
+            let rec = ChargeRecord(id: id,
+                                   startAt: chargeStartAt,
+                                   endAt: endAt,
+                                   startKwh: startKwh,
+                                   endKwh: endKwh,
+                                   gainedKwh: gained,
+                                   cost: 0,
+                                   lat: lat, lng: lng,
+                                   place: "",
+                                   chargeType: type)
+            Store.shared.upsertChargeRecord(rec)
+            chargeRecords = Store.shared.loadChargeRecords()
+            AutoEngine.shared.log(String(format: "· 充电记录已存 · 充入 %.2f 度（%.2f→%.2f）· %@",
+                                         gained, startKwh, endKwh, type == 1 ? "快充" : "慢充"))
+            resolveChargePlace(recordId: id, lat: lat, lng: lng)
+        }
     }
 
     /// 2.37：按平均充电功率判快慢充（1=快充，0=慢充）。功率 = 度数 kWh / 时长小时。
@@ -6226,6 +6503,26 @@ final class LLBStore: ObservableObject {
         }
         // 2.33：归档今天（里程/耗电/充电/费用）到历史。充电度数取当日已累计值。
         archiveTodayEnergy()
+        // 2.48/2.50：追加一条车辆状态快照（能耗 + 电压/电流/SOC/温度/充电/锁/上电/坐标）。
+        // 节流在 Store.appendStatusSample 里做（10 分钟一条），这里只负责喂数。
+        // 让「车辆状态历史」能长期本地保存 —— B 账号云端不保留历史，只有这么存。
+        if let k = Double(kwhRaw) {
+            var s = EnergySample(ts: Int64(Date().timeIntervalSince1970),
+                                 kwh: k,
+                                 odo: Double(mile) ?? 0)
+            s.voltage = Double(st.voltage.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            s.current = Double(st.current.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            s.soc = Double(st.soc.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            s.range = Double(st.range.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            s.batteryTemp = Double(st.batteryTemp.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            s.motorTemp = Double(st.motorTemp.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            s.charging = st.isCharging
+            s.powered = st.isPowered
+            s.locked = st.lockedState
+            s.lat = Double(st.lat.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            s.lng = Double(st.lng.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+            Store.shared.appendStatusSample(s)
+        }
     }
 
     /// 2.33/2.34：把「今天」的能耗结果写进历史（按日期去重，永久保留）。
@@ -7330,7 +7627,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2312b"
+    static let buildTag = "b2315a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -13371,6 +13668,8 @@ struct SettingsView: View {
     /// 1.84：菱菱邦第二账号状态（只用来给「车辆信息与充电」入口显示已连接 / 未设置）
     @ObservedObject var llb = LLBStore.shared
     @State private var showDiag = false
+    /// 2.50：车辆状态历史查看弹层
+    @State private var showStatusHistory = false
 
     var body: some View {
         NavigationView {
@@ -13401,6 +13700,9 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showDiag) {
                 DiagView().environmentObject(e).appTheme()
+            }
+            .sheet(isPresented: $showStatusHistory) {
+                StatusHistoryView()
             }
         }
         .navigationViewStyle(.stack)
@@ -13597,6 +13899,25 @@ struct SettingsView: View {
                         NavRow(icon: "bolt.car",
                                title: "车辆信息与充电",
                                value: llb.configured ? "菱菱邦 · 已连接" : "菱菱邦 · 未设置")
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    hairline
+                    // 2.50：车辆保养记录 —— 手动记里程/项目/费用，本地保存
+                    NavigationLink(destination: MaintenanceView()) {
+                        NavRow(icon: "wrench.and.screwdriver",
+                               title: "车辆保养记录",
+                               value: "里程 / 项目 / 费用")
+                    }
+                    .buttonStyle(PlainButtonStyle())
+                    hairline
+                    // 2.50：车辆状态历史 —— 本地长期保存的状态快照，从能耗统计页挪到设置里
+                    Button {
+                        Haptic.tap()
+                        showStatusHistory = true
+                    } label: {
+                        NavRow(icon: "clock.arrow.circlepath",
+                               title: "车辆状态历史",
+                               value: "本地快照")
                     }
                     .buttonStyle(PlainButtonStyle())
                     hairline
@@ -14573,7 +14894,12 @@ struct LLBExtraCell: View {
             // 详情页仍显示「昨日行驶里程」。车机无原生功率字段
             // （chargePower 恒空、supportChargePower=0），只能按 V×|I| 估算。
             if isHome {
-                guard let v = Double(LLBExtraCell.trimmed(st.voltage)),
+                // 2.48：主页显示「瞬时功耗」。只排除「充电中」——充电时的电流是充入
+                // 动力电池的充电功率（303V×9.7A≈2.9kW），不是行驶/驱动功耗，不该挂在这格。
+                // 但「上电/RAP/行驶」都算在用电，都要显示（isPowered 判据太严，RAP 时
+                // 高压未吸合、电压是小电瓶 12V，会被误杀），所以这里只挡充电这一种情况。
+                guard !st.isCharging,
+                      let v = Double(LLBExtraCell.trimmed(st.voltage)),
                       let a = Double(LLBExtraCell.trimmed(st.current)),
                       v > 0 else { return "—" }
                 let kw = v * abs(a) / 1000.0
@@ -19771,12 +20097,16 @@ struct EnergyView: View {
     @State private var manualDate = Date()
     @State private var manualKwh = ""
     @State private var manualCost = ""
+    /// 2.48：自定义时段的起止时间（默认「本周」跨度，方便用户在此基础上微调）
+    @State private var customStart = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
+    @State private var customEnd = Date()
 
     enum Span: String, CaseIterable, Identifiable {
         case week = "本周"
         case month = "本月"
         case year = "今年"
         case all = "全部"
+        case custom = "自定义"
         var id: String { rawValue }
     }
 
@@ -19880,6 +20210,8 @@ struct EnergyView: View {
         }
     }
 
+    /// 2.50：车辆状态历史入口已挪到「设置 → 更多」，能耗统计页不再显示。
+
     private var todayKm: String {
         // 2.44：今日里程统一走 Store.todayMileageKm()（快照差值优先、增量兜底），
         // 和车辆信息页 / 历史轨迹页口径一致。
@@ -19950,7 +20282,36 @@ struct EnergyView: View {
                     }
                 }
                 .pickerStyle(.segmented)
-                .frame(width: 230)
+                .frame(width: 260)
+            }
+
+            // 2.48：自定义时段 —— 显示起止时间选择器
+            if span == .custom {
+                VStack(spacing: 8) {
+                    HStack(spacing: 8) {
+                        Text("起")
+                            .font(.system(size: 12))
+                            .foregroundColor(UI.dim)
+                        DatePicker("", selection: $customStart, displayedComponents: [.date, .hourAndMinute])
+                            .labelsHidden()
+                            .datePickerStyle(.compact)
+                        Spacer()
+                        Text("止")
+                            .font(.system(size: 12))
+                            .foregroundColor(UI.dim)
+                        DatePicker("", selection: $customEnd, displayedComponents: [.date, .hourAndMinute])
+                            .labelsHidden()
+                            .datePickerStyle(.compact)
+                    }
+                    .padding(10)
+                    .background(UI.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UI.line, lineWidth: 1))
+                    Text("按采样点还原该时段（约 10 分钟一条）；耗电 = 剩余度数降幅，充电 = 剩余度数升幅，里程 = 总里程表差值。")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(UI.dim)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
 
             let days = filteredDays
@@ -19996,7 +20357,7 @@ struct EnergyView: View {
         )
     }
 
-    /// 按当前汇总区间筛出记录（含今日）
+    /// 按当前汇总区间筛出记录（含今日）。自定义时段走采样点还原。
     private var filteredDays: [EnergyDay] {
         let now = Date()
         let cal = Calendar(identifier: .gregorian)
@@ -20021,7 +20382,36 @@ struct EnergyView: View {
             return history.filter { $0.day.hasPrefix(prefix) }
         case .all:
             return history
+        case .custom:
+            // 2.48：用采样点还原 [起, 止] 时段，合成一条「虚拟 EnergyDay」
+            return customRangeDays
         }
+    }
+
+    /// 2.48：自定义时段 —— 用小时级采样点还原该时段的里程 / 耗电 / 充电度数。
+    /// 耗电 = 相邻采样点剩余度数下降之和；充电 = 上升之和；里程 = 首尾总里程差值。
+    /// 充电费用无法从采样点还原（费用是手动填的），自定义时段费用恒为 0。
+    private var customRangeDays: [EnergyDay] {
+        let samples = Store.shared.loadEnergySamples()
+        let lo = Int64(customStart.timeIntervalSince1970)
+        let hi = Int64(customEnd.timeIntervalSince1970)
+        // 区间内 + 紧邻区间前的一个点（作起始锚点）
+        let inRange = samples.filter { $0.ts >= lo && $0.ts <= hi }
+        let before = samples.last(where: { $0.ts < lo })
+        let seq = (before.map { [$0] } ?? []) + inRange
+        guard seq.count >= 1 else { return [] }
+
+        var used = 0.0      // 剩余度数下降（耗电）
+        var charged = 0.0   // 剩余度数上升（充电）
+        for i in 1..<seq.count {
+            let d = seq[i].kwh - seq[i-1].kwh
+            if d < 0 { used += -d } else { charged += d }
+        }
+        // 里程 = 首尾总里程差值
+        let km = max(0, (seq.last?.odo ?? 0) - (seq.first?.odo ?? 0))
+        // 自定义时段没有"费用"维度，用 0；日期用起日占位
+        let day = Diary.ymd(customStart)
+        return [EnergyDay(day: day, km: km, usedKwh: used, chargedKwh: charged, chargedCost: 0)]
     }
 
     // MARK: 充电记录（每次充电一条）
@@ -20080,14 +20470,26 @@ struct EnergyView: View {
                         Text(recordTitle(rec))
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(UI.text)
+                        // 2.48：进行中的充电（插枪后未结束）标一个「充电中」小标签
+                        if rec.isInProgress {
+                            Text("充电中")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(UI.ok)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(UI.ok.opacity(0.12))
+                                .clipShape(Capsule())
+                        }
                         // 2.37：快/慢充小标签（挪到左侧，与标题并排）
-                        Text(rec.chargeTypeText)
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundColor(rec.chargeType == 1 ? UI.orange : UI.accent)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background((rec.chargeType == 1 ? UI.orange : UI.accent).opacity(0.12))
-                            .clipShape(Capsule())
+                        if !rec.isInProgress {
+                            Text(rec.chargeTypeText)
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(rec.chargeType == 1 ? UI.orange : UI.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background((rec.chargeType == 1 ? UI.orange : UI.accent).opacity(0.12))
+                                .clipShape(Capsule())
+                        }
                     }
                     Text(recordSubtitle(rec))
                         .font(.system(size: 11))
@@ -20522,6 +20924,559 @@ struct ManualRecordSheet: View {
         let ts = Int64(date.timeIntervalSince1970)
         llb.addChargeRecord(startAt: ts, gainedKwh: k, cost: c, lat: 0, lng: 0, place: "", chargeType: chargeType)
         pm.wrappedValue.dismiss()
+    }
+}
+
+/// 2.50：车辆状态历史 —— 本地长期保存的状态快照，按时间倒序列出。
+/// 数据来自 Store 的能耗/状态采样点（每 10 分钟一条、保留 90 天），云端清了也还在。
+struct StatusHistoryView: View {
+    private var samples: [EnergySample] {
+        return Store.shared.loadEnergySamples().reversed()
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView(.vertical, showsIndicators: false) {
+                if samples.isEmpty {
+                    VStack(spacing: 8) {
+                        Image(systemName: "clock.badge.questionmark")
+                            .font(.system(size: 40))
+                            .foregroundColor(UI.dim)
+                        Text("还没有历史快照")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundColor(UI.text)
+                        Text("从安装这个版本起，App 每次刷新车辆状态（约 10 分钟一条）都会在这里存一份本地快照。之前的云端状态不保留历史，无法回补。")
+                            .font(.system(size: 12))
+                            .foregroundColor(UI.dim)
+                            .multilineTextAlignment(.center)
+                            .lineSpacing(3)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal, 24)
+                    .padding(.top, 80)
+                } else {
+                    VStack(spacing: 0) {
+                        ForEach(samples) { s in
+                            statusRow(s)
+                            if s.id != samples.last?.id {
+                                Rectangle().fill(UI.line).frame(height: 1).padding(.leading, 14)
+                            }
+                        }
+                    }
+                    .background(UI.card)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(UI.line, lineWidth: 1))
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 24)
+                }
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("车辆状态历史")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarItems(trailing:
+                Button("关闭") { pm.wrappedValue.dismiss() }
+                    .font(.system(size: 14))
+                    .foregroundColor(UI.accent)
+            )
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    @Environment(\.presentationMode) private var pm
+
+    private func statusRow(_ s: EnergySample) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(fmtTime(s.ts))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(UI.text)
+                Spacer()
+                stateBadge(s)
+            }
+            // 三列关键读数
+            HStack(spacing: 0) {
+                metric("电压", s.voltage > 0 ? String(format: "%.1fV", s.voltage) : "—")
+                metric("电流", s.current != 0 ? String(format: "%.1fA", s.current) : "—")
+                metric("电量", s.soc > 0 ? String(format: "%.0f%%", s.soc) : "—")
+            }
+            HStack(spacing: 0) {
+                metric("剩余", s.kwh > 0 ? String(format: "%.1f度", s.kwh) : "—")
+                metric("总里程", s.odo > 0 ? String(format: "%.0fkm", s.odo) : "—")
+                metric("续航", s.range > 0 ? String(format: "%.0fkm", s.range) : "—")
+            }
+            if s.batteryTemp > 0 || s.motorTemp > 0 {
+                HStack(spacing: 0) {
+                    if s.batteryTemp > 0 { metric("电池温", String(format: "%.0f℃", s.batteryTemp)) }
+                    if s.motorTemp > 0 { metric("电机温", String(format: "%.0f℃", s.motorTemp)) }
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+    }
+
+    private func stateBadge(_ s: EnergySample) -> some View {
+        HStack(spacing: 4) {
+            if s.charging {
+                Text("充电中")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(UI.ok)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(UI.ok.opacity(0.12)).clipShape(Capsule())
+            } else if s.powered {
+                Text("已上电")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(UI.accent)
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(UI.accent.opacity(0.12)).clipShape(Capsule())
+            }
+            if let locked = s.locked {
+                Text(locked ? "已锁" : "未锁")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(locked ? UI.dim : UI.warn)
+            }
+        }
+    }
+
+    private func metric(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 3) {
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundColor(UI.dim)
+            Text(value)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(UI.text)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func fmtTime(_ ts: Int64) -> String {
+        guard ts > 0 else { return "—" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+}
+
+
+// ==========================================================================
+//  SXKC/UI/MaintenanceView.swift  ——  车辆保养记录
+// ==========================================================================
+
+// MARK: - 2.50 车辆保养记录
+
+/// 电车常见保养项目（预设勾选项）。用户可勾选，也可手动补自定义文字。
+enum MaintenancePreset {
+    static let items: [String] = [
+        "齿轮油（减速器油）",
+        "制动液",
+        "冷却液（防冻液）",
+        "空调滤芯",
+        "制动系统检查",
+        "轮胎换位 / 四轮定位",
+        "电池（三电）检查",
+        "高压线路检查",
+        "底盘螺栓紧固",
+        "雨刮器 / 雨刮水",
+        "常规全车检查",
+        "小电瓶（12V）检查"
+    ]
+}
+
+/// 保养记录列表页：按里程倒序列出，顶部做「下次保养」提醒，右下「新增」。
+struct MaintenanceView: View {
+    @Environment(\.presentationMode) private var pm
+    @State private var records: [MaintenanceRecord] = Store.shared.loadMaintenanceRecords()
+    @State private var showEdit = false
+    @State private var editing: MaintenanceRecord?
+
+    /// 按里程降序（最新保养在最上）
+    private var sorted: [MaintenanceRecord] {
+        return records.sorted { $0.odo > $1.odo }
+    }
+
+    /// 下次保养提醒：取「下次保养里程」里最大的那条
+    private var nextTip: (odo: Double, due: Bool)? {
+        guard let latest = sorted.first(where: { $0.nextOdo > 0 }) else { return nil }
+        let cur = currentOdo
+        return (latest.nextOdo, cur >= latest.nextOdo)
+    }
+
+    /// 当前总里程（优先取车辆信息页的 B 账号读数，读不到则用最近一条保养里程兜底）
+    private var currentOdo: Double {
+        let m = LLBStore.shared.status?.mileage.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if let b = Double(m), b > 0 { return b }
+        return sorted.first?.odo ?? 0
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 0) {
+                    // 顶部：下次保养提醒
+                    if let tip = nextTip {
+                        reminderBanner(nextOdo: tip.odo, due: tip.due, current: currentOdo)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 12)
+                    }
+
+                    if sorted.isEmpty {
+                        emptyView
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(sorted) { r in
+                                recordRow(r)
+                                if r.id != sorted.last?.id {
+                                    Rectangle().fill(UI.line).frame(height: 1).padding(.leading, 14)
+                                }
+                            }
+                        }
+                        .background(UI.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(UI.line, lineWidth: 1))
+                        .padding(.horizontal, 16)
+                        .padding(.top, 12)
+                    }
+
+                    // 汇总
+                    if !sorted.isEmpty {
+                        summaryRow
+                            .padding(.horizontal, 16)
+                            .padding(.top, 14)
+                    }
+                }
+                .padding(.bottom, 30)
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("车辆保养记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarItems(
+                leading: Button("关闭") { pm.wrappedValue.dismiss() }
+                    .font(.system(size: 14))
+                    .foregroundColor(UI.accent),
+                trailing: Button(action: {
+                    editing = nil
+                    showEdit = true
+                }) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "plus.circle.fill").font(.system(size: 14))
+                        Text("新增").font(.system(size: 14, weight: .medium))
+                    }
+                    .foregroundColor(UI.accent)
+                }
+            )
+            .sheet(isPresented: $showEdit) {
+                MaintenanceEditView(existing: editing, onSave: { reload() })
+            }
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func reload() {
+        records = Store.shared.loadMaintenanceRecords()
+    }
+
+    /// 下次保养提醒横幅
+    private func reminderBanner(nextOdo: Double, due: Bool, current: Double) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: due ? "exclamationmark.triangle.fill" : "bell.fill")
+                .font(.system(size: 16))
+                .foregroundColor(due ? UI.warn : UI.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(due ? "该保养了" : "下次保养提醒")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(due ? UI.warn : UI.text)
+                if current > 0 {
+                    Text(due
+                         ? "当前里程 \(String(format: "%.0f", current)) km，已超过建议保养里程 \(String(format: "%.0f", nextOdo)) km"
+                         : "建议保养里程 \(String(format: "%.0f", nextOdo)) km，当前 \(String(format: "%.0f", current)) km，还差 \(String(format: "%.0f", max(0, nextOdo - current))) km")
+                        .font(.system(size: 11))
+                        .foregroundColor(UI.dim)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer()
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(due ? UI.warn.opacity(0.10) : UI.accent.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(due ? UI.warn.opacity(0.3) : UI.accent.opacity(0.2), lineWidth: 1))
+    }
+
+    private var emptyView: some View {
+        VStack(spacing: 8) {
+            Image(systemName: "wrench.and.screwdriver")
+                .font(.system(size: 40))
+                .foregroundColor(UI.dim)
+            Text("还没有保养记录")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundColor(UI.text)
+            Text("点右上角「新增」，手动记下里程、保养项目和费用。这些记录只存在本机，不会上传。")
+                .font(.system(size: 12))
+                .foregroundColor(UI.dim)
+                .multilineTextAlignment(.center)
+                .lineSpacing(3)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 24)
+        .padding(.top, 80)
+    }
+
+    private var summaryRow: some View {
+        HStack(spacing: 10) {
+            statCell("保养次数", "\(sorted.count)", "次", UI.accent)
+            statCell("累计费用", totalCost, "元", UI.orange)
+        }
+    }
+
+    private var totalCost: String {
+        let sum = records.reduce(0) { $0 + $1.cost }
+        return sum > 0 ? String(format: "%.2f", sum) : "—"
+    }
+
+    private func statCell(_ title: String, _ value: String, _ unit: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.system(size: 12)).foregroundColor(UI.dim)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.system(size: 20, weight: .semibold, design: .rounded))
+                    .foregroundColor(value == "—" ? UI.dim : color)
+                Text(unit).font(.system(size: 11)).foregroundColor(UI.dim)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(UI.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(UI.line, lineWidth: 1))
+    }
+
+    private func recordRow(_ r: MaintenanceRecord) -> some View {
+        Button(action: {
+            editing = r
+            showEdit = true
+        }) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text(String(format: "%.0f km", r.odo))
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundColor(UI.text)
+                        Text(fmtDate(r.dateAt))
+                            .font(.system(size: 11))
+                            .foregroundColor(UI.dim)
+                    }
+                    Text(r.items.joined(separator: " · "))
+                        .font(.system(size: 12))
+                        .foregroundColor(UI.text.opacity(0.85))
+                        .lineLimit(2)
+                    if r.nextOdo > 0 {
+                        Text("下次保养 \(String(format: "%.0f", r.nextOdo)) km")
+                            .font(.system(size: 11))
+                            .foregroundColor(UI.dim)
+                    }
+                }
+                Spacer(minLength: 8)
+                if r.cost > 0 {
+                    Text(String(format: "¥%.0f", r.cost))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundColor(UI.orange)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(UI.dim.opacity(0.55))
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+    }
+
+    private func fmtDate(_ ts: Int64) -> String {
+        guard ts > 0 else { return "—" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+}
+
+/// 新增 / 编辑一条保养记录。里程必填，项目可勾选+自定义，费用/下次里程/备注选填。
+struct MaintenanceEditView: View {
+    let existing: MaintenanceRecord?
+    var onSave: () -> Void
+    @Environment(\.presentationMode) private var pm
+
+    @State private var date = Date()
+    @State private var odo = ""
+    @State private var selected: Set<String> = []
+    @State private var customItem = ""
+    @State private var cost = ""
+    @State private var nextOdo = ""
+    @State private var note = ""
+
+    init(existing: MaintenanceRecord?, onSave: @escaping () -> Void) {
+        self.existing = existing
+        self.onSave = onSave
+        if let e = existing {
+            _date = State(initialValue: Date(timeIntervalSince1970: TimeInterval(e.dateAt)))
+            _odo = State(initialValue: e.odo > 0 ? String(format: "%.0f", e.odo) : "")
+            _selected = State(initialValue: Set(e.items.filter { MaintenancePreset.items.contains($0) }))
+            _customItem = State(initialValue: e.items.filter { !MaintenancePreset.items.contains($0) }.joined(separator: "、"))
+            _cost = State(initialValue: e.cost > 0 ? String(format: "%.2f", e.cost) : "")
+            _nextOdo = State(initialValue: e.nextOdo > 0 ? String(format: "%.0f", e.nextOdo) : "")
+            _note = State(initialValue: e.note)
+        }
+    }
+
+    private var canSave: Bool {
+        return (Double(odo) ?? 0) > 0
+    }
+
+    var body: some View {
+        NavigationView {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    // 保养日期
+                    fieldLabel("保养日期")
+                    DatePicker("", selection: $date, displayedComponents: [.date])
+                        .labelsHidden()
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                    // 里程（必填）
+                    fieldLabel("保养时里程（km，必填）")
+                    TextField("例如 12500", text: $odo)
+                        .keyboardType(.numberPad)
+                        .textField()
+
+                    // 保养项目（预设勾选）
+                    fieldLabel("保养项目（可多选，也可自定义）")
+                    FlowChips(items: MaintenancePreset.items, selected: $selected)
+
+                    // 自定义项目
+                    TextField("其它项目（可选，多个用顿号分隔）", text: $customItem)
+                        .textField()
+
+                    // 费用
+                    fieldLabel("保养费用（元，选填）")
+                    TextField("例如 350", text: $cost)
+                        .keyboardType(.decimalPad)
+                        .textField()
+
+                    // 下次保养里程
+                    fieldLabel("下次建议保养里程（km，选填）")
+                    TextField("例如 16500", text: $nextOdo)
+                        .keyboardType(.numberPad)
+                        .textField()
+
+                    // 备注
+                    fieldLabel("备注（选填）")
+                    TextField("例如 换了后桥齿轮油", text: $note)
+                        .textField()
+                }
+                .padding(16)
+                .padding(.bottom, 20)
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle(existing == nil ? "新增保养记录" : "编辑保养记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarItems(
+                leading: Button("取消") { pm.wrappedValue.dismiss() }
+                    .font(.system(size: 14)).foregroundColor(UI.dim),
+                trailing: Button("保存") { commit() }
+                    .font(.system(size: 14, weight: .medium)).foregroundColor(UI.accent)
+                    .disabled(!canSave)
+                    .opacity(canSave ? 1 : 0.4)
+            )
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    private func fieldLabel(_ t: String) -> some View {
+        Text(t).font(.system(size: 13)).foregroundColor(UI.dim)
+    }
+
+    private func commit() {
+        guard let o = Double(odo.trimmingCharacters(in: .whitespacesAndNewlines)), o > 0 else { return }
+        var items: [String] = []
+        items.append(contentsOf: MaintenancePreset.items.filter { selected.contains($0) })
+        let custom = customItem
+            .split(separator: "、")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        items.append(contentsOf: custom)
+
+        let c = Double(cost.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let n = Double(nextOdo.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let ts = Int64(date.timeIntervalSince1970)
+        let id = existing?.id ?? String(Int64(Date().timeIntervalSince1970))
+
+        let rec = MaintenanceRecord(id: id, dateAt: ts, odo: o, items: items,
+                                    cost: c, nextOdo: n, note: note)
+        Store.shared.upsertMaintenanceRecord(rec)
+        onSave()
+        pm.wrappedValue.dismiss()
+    }
+}
+
+/// 多选标签流式布局（保养项目勾选）
+struct FlowChips: View {
+    let items: [String]
+    @Binding var selected: Set<String>
+
+    var body: some View {
+        FlexibleChipsLayout {
+            ForEach(items, id: \.self) { item in
+                let on = selected.contains(item)
+                Button(action: { toggle(item) }) {
+                    Text(item)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(on ? .white : UI.text)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(on ? UI.accent : UI.card)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(on ? UI.accent : UI.line, lineWidth: 1))
+                }
+                .buttonStyle(PlainButtonStyle())
+            }
+        }
+    }
+
+    private func toggle(_ item: String) {
+        if selected.contains(item) { selected.remove(item) } else { selected.insert(item) }
+    }
+}
+
+/// 简单流式布局（iOS 14 用 LazyVGrid 自适应宽度实现换行）
+struct FlexibleChipsLayout<Content: View>: View {
+    private let content: Content
+
+    init(@ViewBuilder content: () -> Content) {
+        self.content = content()
+    }
+
+    var body: some View {
+        let columns = [GridItem(.adaptive(minimum: 96), spacing: 8)]
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 8) {
+            content
+        }
+    }
+}
+
+/// 文本输入框统一样式
+extension View {
+    func textField() -> some View {
+        self
+            .font(.system(size: 15))
+            .padding(12)
+            .background(UI.card)
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UI.line, lineWidth: 1))
     }
 }
 
