@@ -7627,7 +7627,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2315a"
+    static let buildTag = "b2316a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -12015,10 +12015,10 @@ struct LockGlyph: View {
     }
 }
 
-/// 2.21：开锁/锁车主按钮图标重绘（方案 A）。
-/// - 开锁：锁梁两端都离体，只剩一条悬空弧线，锁体上无锁孔 → 明显「开」；
-/// - 锁车：锁梁两端插入锁体（闭合），锁体中央有实心锁孔 → 明显「锁」。
-/// 两者靠「锁梁是否闭合 + 有无锁孔」区分，比旧版「锁梁只翘起一端」差别大得多。
+/// 2.51：开锁/锁车主按钮图标重绘（网络开锁锁芯状态）。
+/// - 锁车：锁梁两端插入锁体（闭合），锁体中央有实心圆点锁孔 → 明显「锁」；
+/// - 开锁：锁梁右端脱离锁体、向右上方大幅张开 → 明显「开」。
+/// 锁体 x=5.5 宽 13（圆角方形），锁梁向右上拱起，比旧版「锁梁只翘起一端」差别大得多。
 struct PadlockGlyph: Shape {
     var open: Bool
 
@@ -12030,24 +12030,23 @@ struct PadlockGlyph: Shape {
             return CGPoint(x: ox + x * s, y: oy + y * s)
         }
         var p = Path()
-        // 锁体（圆角矩形）
-        let body = CGRect(x: ox + 4.5 * s, y: oy + 11.0 * s, width: 15.0 * s, height: 9.5 * s)
-        p.addRoundedRect(in: body, cornerSize: CGSize(width: 3.2 * s, height: 3.2 * s))
+        // 锁体（圆角方形，居中略偏下）
+        let body = CGRect(x: ox + 5.5 * s, y: oy + 11.0 * s, width: 13.0 * s, height: 9.5 * s)
+        p.addRoundedRect(in: body, cornerSize: CGSize(width: 2.8 * s, height: 2.8 * s))
         // 锁梁
         if open {
-            // 开锁：锁梁两端都悬空、离体（左端从锁体上方起，右端不到锁体就断）
-            p.move(to: pt(8.2, 11.0))
-            p.addLine(to: pt(8.2, 6.6))
-            p.addArc(center: pt(12.0, 6.6), radius: 3.8 * s,
-                     startAngle: .degrees(180), endAngle: .degrees(360), clockwise: false)
-            p.addLine(to: pt(15.8, 8.4))
+            // 开锁：锁梁右端脱离锁体、向右上方大幅张开
+            p.move(to: pt(7.0, 11.0))
+            p.addLine(to: pt(7.0, 7.0))
+            p.addArc(center: pt(11.5, 7.0), radius: 4.5 * s,
+                     startAngle: .degrees(180), endAngle: .degrees(310), clockwise: false)
         } else {
             // 锁车：锁梁两端都插入锁体（闭合）
-            p.move(to: pt(8.2, 11.0))
-            p.addLine(to: pt(8.2, 6.6))
-            p.addArc(center: pt(12.0, 6.6), radius: 3.8 * s,
+            p.move(to: pt(7.0, 11.0))
+            p.addLine(to: pt(7.0, 7.0))
+            p.addArc(center: pt(11.5, 7.0), radius: 4.5 * s,
                      startAngle: .degrees(180), endAngle: .degrees(0), clockwise: false)
-            p.addLine(to: pt(15.8, 11.0))
+            p.addLine(to: pt(16.0, 11.0))
         }
         return p
     }
@@ -12061,7 +12060,7 @@ struct PadlockKeyhole: Shape {
         let oy = rect.midY - 12.0 * s
         let cx = ox + 12.0 * s
         let cy = oy + 15.6 * s
-        let r = 1.3 * s
+        let r = 1.5 * s
         return Path(ellipseIn: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
     }
 }
@@ -12071,7 +12070,7 @@ struct PadlockKeyhole: Shape {
 /// - 主按钮（开锁）：实心点缀蓝，白色文字与图标
 /// - 次按钮（锁车）：纸白底 + 1px 细描边 + 墨色文字与图标（暗色下是深灰卡片 + 细描边）
 struct BigButton: View {
-    enum Kind { case primary, neutral }
+    enum Kind { case primary, neutral, danger }
 
     let title: String
     let icon: String
@@ -12083,8 +12082,27 @@ struct BigButton: View {
     var lockOpen: Bool? = nil
     let action: () -> Void
 
-    private var fg: Color { kind == .primary ? Color.white : UI.text }
-    private var bg: Color { kind == .primary ? UI.accent : UI.card }
+    private var fg: Color {
+        switch kind {
+        case .primary: return Color.white
+        case .danger:  return UI.bad
+        case .neutral: return UI.text
+        }
+    }
+    private var bg: Color {
+        switch kind {
+        case .primary: return UI.accent
+        case .danger:  return UI.card
+        case .neutral: return UI.card
+        }
+    }
+    private var stroke: Color {
+        switch kind {
+        case .danger:  return UI.bad
+        case .neutral: return UI.line
+        case .primary: return Color.clear
+        }
+    }
 
     var body: some View {
         Button(action: {
@@ -12118,7 +12136,7 @@ struct BigButton: View {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(kind == .neutral ? UI.line : Color.clear, lineWidth: 1)
+                    .stroke(stroke, lineWidth: 1)
             )
             .opacity(enabled ? 1 : 0.4)
         }
@@ -13353,7 +13371,7 @@ struct MainView: View {
             }
             BigButton(title: (e.acting && e.actingDir == 2) ? "锁车中…" : "锁车",
                       icon: "",
-                      kind: .neutral,
+                      kind: .danger,
                       busy: e.acting && e.actingDir == 2,
                       lockOpen: false) {
                 e.manual(unlock: false)
@@ -14817,10 +14835,10 @@ struct LLBExtraItem {
 
     static let all: [LLBExtraItem] = [
         LLBExtraItem(label: "续航里程", kind: 0),
-        LLBExtraItem(label: "电量", kind: 1),
+        LLBExtraItem(label: "车锁状态", kind: 4),
         LLBExtraItem(label: "上电状态", kind: 2),
         LLBExtraItem(label: "车门状态", kind: 3),
-        LLBExtraItem(label: "车锁状态", kind: 4),
+        LLBExtraItem(label: "电量", kind: 1),
         LLBExtraItem(label: "昨日行驶里程", kind: 5),
         LLBExtraItem(label: "总里程", kind: 6),
         LLBExtraItem(label: "今日里程", kind: 7)
@@ -15874,32 +15892,9 @@ struct ChargeDetailSheet: View {
         return "未插枪"
     }
 
-    /// 1.95：电流接口有方向符号（负=流入电池/充电，正=流出/放电），这里显示大小 + 方向词。
-    private var currentText: String {
-        let t = st.current.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty { return "—" }
-        guard let a = Double(t) else { return t }
-        let mag = LLBStatCell.mag(t, decimals: 1)
-        if a < 0 { return mag + " A（充入）" }
-        if a > 0 { return mag + " A（输出）" }
-        return "0.0 A"
-    }
-
     private var voltageText: String {
         let v = LLBStatCell.num(st.voltage, decimals: 1)
         return v == "—" ? "—" : v + " V"
-    }
-
-    /// 充电功率：只在**确实在充电**时才用 电压×|电流|÷1000 估算。
-    /// 1.89：车辆只上电不充电时同样有 299V / 4.9A（DC-DC 工作），以前会误显示成「1.5kW 慢充」。
-    /// 1.94：充电时接口电流是**负值**（实测 -74.6A / -83.4A / -87.9A），旧代码 `a > 0` 直接返回「—」；
-    /// 现在取绝对值。车机 `chargePower` 字段恒空（carInfo.supportChargePower=0），只能 V×|I| 估算。
-    private var powerText: String {
-        guard isCharging else { return "—" }
-        guard let v = Double(st.voltage.trimmingCharacters(in: .whitespacesAndNewlines)),
-              let a = Double(st.current.trimmingCharacters(in: .whitespacesAndNewlines)),
-              v > 0, a != 0 else { return "—" }
-        return String(format: "%.1f kW", v * abs(a) / 1000.0)
     }
 
     private var chargeKind: String {
@@ -15957,21 +15952,46 @@ struct ChargeDetailSheet: View {
         return isCharging ? name + " · " + chargeKind : name
     }
 
-    /// 底部「电池信息」两列三行 6 项
-    private var batteryItems: [(String, String)] {
-        let h = LLBStatCell.num(st.batteryHealth, decimals: -1)
-        let energy = LLBStatCell.num(st.remainingEnergy, decimals: -1)
-        let bt = LLBStatCell.num(st.batteryTemp, decimals: 0)
-        let lv = LLBStatCell.num(st.lowBatVol, decimals: 1)
-        let trip = llb.yesterdayTrip.trimmingCharacters(in: .whitespacesAndNewlines)
-        return [
-            ("健康度", h == "—" ? "—" : h + "%"),
-            ("插枪", st.plugState == 1 ? "已插枪" : "未插枪"),
-            ("剩余电量", energy == "—" ? "—" : energy + " 度"),
-            ("电池温度", bt == "—" ? "—" : bt + "℃"),
-            ("小电瓶", lv == "—" ? "—" : lv + " V"),
-            ("昨日里程", trip.isEmpty ? "—" : LLBExtraCell.grouped(trip) + " km")
-        ]
+    /// 2.51：正在进行的充电记录（插枪即落盘，endAt==0）。用于算已充时长/已充入电量。
+    private var activeRecord: ChargeRecord? {
+        return llb.chargeRecords.first { $0.isInProgress }
+    }
+
+    /// 2.51：已充时长（从插枪时刻到现在）。
+    private var chargedDurationText: String {
+        guard isCharging, let r = activeRecord, r.startAt > 0 else { return "—" }
+        let sec = max(0, Int64(Date().timeIntervalSince1970) - r.startAt)
+        if sec < 60 { return "\(sec) 秒" }
+        let m = sec / 60
+        if m < 60 { return "\(m) 分钟" }
+        let h = m / 60, rm = m % 60
+        return rm == 0 ? "\(h) 小时" : "\(h) 小时 \(rm) 分"
+    }
+
+    /// 2.51：已充入电量（本次）。优先取记录里累计的 gainedKwh（结束回填）；
+    /// 进行中则用「当前剩余度数 − 开始剩余度数」实时估算。
+    private var chargedKwhText: String {
+        guard isCharging, let r = activeRecord, r.startKwh > 0 else { return "—" }
+        let cur = Double(st.remainingEnergy.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        if cur > 0 {
+            let gained = max(0, cur - r.startKwh)
+            return String(format: "%.1f 度", gained)
+        }
+        if r.gainedKwh > 0 { return String(format: "%.1f 度", r.gainedKwh) }
+        return "—"
+    }
+
+    /// 2.51：充电倒计时（与剩余时间同源 leftChargeTime，但做大字倒计时展示）。
+    private var countdownText: String {
+        guard isCharging else { return "—" }
+        if socValue >= 100 { return "已充满" }
+        let t = st.leftChargeTime.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let m = Int(t), m > 0 else { return "—" }
+        if m >= 60 {
+            let h = m / 60, r = m % 60
+            return r == 0 ? "\(h) 小时" : "\(h) 小时 \(r) 分"
+        }
+        return "\(m) 分钟"
     }
 
     var body: some View {
@@ -16000,69 +16020,86 @@ struct ChargeDetailSheet: View {
 
             ScrollView {
                 VStack(spacing: 12) {
-                    // 1.98：方案 A「大数字焦点」——功率 46pt 大字 + 电量小环，
-                    // 下方 剩余时间 / 电压 / 电流 三等分，底部电池信息两列三行。
-                    Card {
-                        VStack(alignment: .leading, spacing: 0) {
-                            // 顶部状态行
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(isCharging ? UI.ok : UI.dim)
-                                    .frame(width: 7, height: 7)
-                                Text(statusText)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(isCharging ? UI.ok : UI.dim)
-                                Spacer(minLength: 8)
-                                Text(topMeta)
-                                    .font(.system(size: 11))
-                                    .foregroundColor(UI.dim)
-                                    .lineLimit(1)
-                            }
+                    // 2.51：充电详情重排 —— 聚焦「这一枪正在充」的动态数据，
+                    // 绿色统一强调充电过程，静态字段一律不堆进来。靠顶排布。
+                    // ① 状态条
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(isCharging ? UI.ok : UI.dim)
+                            .frame(width: 9, height: 9)
+                        Text(statusText)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(isCharging ? UI.ok : UI.dim)
+                        Spacer(minLength: 8)
+                        Text(topMeta)
+                            .font(.system(size: 11))
+                            .foregroundColor(UI.dim)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(isCharging ? UI.ok.opacity(0.08) : UI.cardHi)
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(isCharging ? UI.ok.opacity(0.25) : UI.line, lineWidth: 1))
 
-                            // 主视觉：功率大字 + 电量小环
-                            HStack(alignment: .bottom, spacing: 12) {
-                                HStack(alignment: .firstTextBaseline, spacing: 5) {
+                    // ② 主卡：功率大字 + 电量环（绿色）
+                    Card {
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("当前充电功率")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(UI.dim)
+                                HStack(alignment: .firstTextBaseline, spacing: 4) {
                                     Text(powerNumber)
-                                        .font(.system(size: 46, weight: .bold))
-                                        .foregroundColor(UI.text)
+                                        .font(.system(size: 48, weight: .bold))
+                                        .foregroundColor(isCharging ? UI.ok : UI.text)
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.55)
                                     if isCharging {
                                         Text("kW")
                                             .font(.system(size: 17, weight: .semibold))
-                                            .foregroundColor(UI.dim)
-                                    }
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                ring
-                            }
-                            .padding(.top, 14)
-
-                            Rectangle().fill(UI.line).frame(height: 1).padding(.top, 16)
-
-                            // 三列：剩余时间 / 电压 / 电流
-                            HStack(alignment: .top, spacing: 0) {
-                                subStat("剩余时间", remainText)
-                                vline
-                                subStat("电压", voltageText)
-                                vline
-                                subStat(currentDir.isEmpty ? "电流" : "电流 · " + currentDir, currentShortText)
-                            }
-                            .padding(.top, 14)
-
-                            Rectangle().fill(UI.line).frame(height: 1).padding(.top, 14)
-
-                            // 电池信息：两列三行
-                            VStack(spacing: 11) {
-                                ForEach(0..<3, id: \.self) { r in
-                                    HStack(alignment: .firstTextBaseline, spacing: 14) {
-                                        gridCell(batteryItems[r * 2].0, batteryItems[r * 2].1)
-                                        gridCell(batteryItems[r * 2 + 1].0, batteryItems[r * 2 + 1].1)
+                                            .foregroundColor(UI.ok)
                                     }
                                 }
                             }
-                            .padding(.top, 14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            ring
                         }
+                        .padding(.vertical, 8)
+                    }
+
+                    // ③ 已充时长 / 已充入电量
+                    HStack(spacing: 12) {
+                        progressCell("已充时长", chargedDurationText)
+                        progressCell("已充入电量", chargedKwhText)
+                    }
+
+                    // ④ 三列：剩余时间 / 电压 / 电流
+                    HStack(spacing: 12) {
+                        trioCell("剩余时间", remainText, highlight: true)
+                        trioCell("电压", voltageText, highlight: false)
+                        trioCell(currentDir.isEmpty ? "电流" : "电流 · " + currentDir, currentShortText, highlight: false)
+                    }
+
+                    // ⑤ 充电倒计时
+                    Card {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("充电倒计时")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(UI.dim)
+                                Text("预计充满时间")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(UI.dim)
+                            }
+                            Spacer()
+                            Text(countdownText)
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundColor(UI.ok)
+                                .minimumScaleFactor(0.6)
+                                .lineLimit(1)
+                        }
+                        .padding(.vertical, 4)
                     }
 
                     if !llb.note.isEmpty && llb.note.hasPrefix("✗") {
@@ -16084,13 +16121,6 @@ struct ChargeDetailSheet: View {
 
     // MARK: 1.98 充电卡片小组件
 
-    private var vline: some View {
-        Rectangle()
-            .fill(UI.line)
-            .frame(width: 1, height: 30)
-            .padding(.horizontal, 12)
-    }
-
     /// 电量小时钟（64pt）：轨道 UI.cardHi、进度 UI.ok。
     private var ring: some View {
         ZStack {
@@ -16103,7 +16133,7 @@ struct ChargeDetailSheet: View {
             VStack(spacing: 0) {
                 Text(socText + (socText == "--" ? "" : "%"))
                     .font(.system(size: 16, weight: .bold))
-                    .foregroundColor(UI.text)
+                    .foregroundColor(UI.ok)
                     .lineLimit(1)
                     .minimumScaleFactor(0.55)
                 Text("电量")
@@ -16116,38 +16146,45 @@ struct ChargeDetailSheet: View {
         .frame(width: 64, height: 64)
     }
 
-    /// 三列之一：小标签 + 15pt 数值
-    private func subStat(_ label: String, _ value: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+    /// 2.51：已充时长 / 已充入电量 两格（绿色数值）。
+    private func progressCell(_ label: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
             Text(label)
                 .font(.system(size: 11))
                 .foregroundColor(UI.dim)
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
             Text(value)
-                .font(.system(size: 15, weight: .semibold))
-                .foregroundColor(UI.text)
+                .font(.system(size: 18, weight: .bold))
+                .foregroundColor(value == "—" ? UI.dim : UI.ok)
                 .lineLimit(1)
-                .minimumScaleFactor(0.65)
+                .minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .background(UI.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(UI.line, lineWidth: 1))
     }
 
-    /// 电池信息两列之一：左标签右数值
-    private func gridCell(_ label: String, _ value: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 4) {
+    /// 2.51：三列之一（剩余时间 / 电压 / 电流），绿色数值，剩余时间可高亮。
+    private func trioCell(_ label: String, _ value: String, highlight: Bool) -> some View {
+        VStack(alignment: .center, spacing: 5) {
             Text(label)
                 .font(.system(size: 11))
                 .foregroundColor(UI.dim)
                 .lineLimit(1)
-            Spacer(minLength: 4)
-            Text(value)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundColor(UI.text)
-                .lineLimit(1)
                 .minimumScaleFactor(0.8)
+            Text(value)
+                .font(.system(size: 16, weight: .bold))
+                .foregroundColor(value == "—" ? UI.dim : UI.ok)
+                .lineLimit(1)
+                .minimumScaleFactor(0.6)
         }
         .frame(maxWidth: .infinity)
+        .padding(.vertical, 14)
+        .padding(.horizontal, 8)
+        .background(highlight ? UI.ok.opacity(0.08) : UI.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(highlight ? UI.ok.opacity(0.25) : UI.line, lineWidth: 1))
     }
 }
 
