@@ -3695,6 +3695,11 @@ final class CarAPI {
     /// 响应在 body.rows 里，每个点纬度在 `t`、经度在 `g`。
     /// 这条只查不写，发错了也不会动车。
     static let CODE_HISTORY = "901011"
+    /// 2.47：历史轨迹「按条行程列表」（只读）。原版 mapHistoryList.xml 里
+    /// tripqry = actions.report.901010 —— 点某天拉出那一天的**一串行程**，
+    /// 每条带起止时间/坐标/地址、起止里程表读数、本段里程 trip、最高速 top。
+    /// 服务端直接算好给的，不需要客户端本地用电压+静止阈值去硬切。
+    static let CODE_TRIPS = "901010"
 
     var uid = ""
     var ssk = ""
@@ -4041,6 +4046,97 @@ final class CarAPI {
         if out.contains(where: { $0.ts > 0 }) {
             out.sort { $0.ts < $1.ts }
         }
+        return out
+    }
+
+    /// 一段服务端行程（901010 的 body.rows 每行）。字段已真机实测（2026-12-30）：
+    ///   bgtdt/bgsdt/edtdt/edsdt = 起止时间（unix 秒，bg 系列是点火、ed 系列是熄火）
+    ///   bglat/bglng/edlat/edlng = 起止坐标（度，WGS-84）
+    ///   bgaddr/edaddr          = 起止地址（服务端逆地理好的，带 [POI 距离]）
+    ///   bgdis/eddis            = 起止里程表读数（米，字符串，如 "64544091"）
+    ///   trip                   = 本段里程（米，如 "10214" = 10.214 km）
+    ///   top                    = 最高速（KM/H）
+    ///   fuel                   = 油耗（电车为 0）
+    /// 注意：原版不单独回「均速」「时长」，这两个由 trip / edsdt-bgsdt 算出来。
+    struct HistoryTrip {
+        var startSec: Int64     // 点火时刻（bgtdt，优先 bgsdt）
+        var endSec: Int64       // 熄火时刻（edtdt，优先 edsdt）
+        var startLat: Double
+        var startLng: Double
+        var endLat: Double
+        var endLng: Double
+        var startAddr: String
+        var endAddr: String
+        var odoStart: Double    // 起步里程表读数（米）
+        var odoEnd: Double      // 止点里程表读数（米）
+        var km: Double          // 本段里程（米 → 公里）
+        var topKph: Double      // 最高速 KM/H
+    }
+
+    /// 取某一天的**行程列表**（901010）。`dayStartSec` 是那天 0 点的 unix 秒。
+    ///
+    /// 只读查询，不会叫车机、不改配置。返回服务端切好的、按时间正序的一段段行程。
+    /// 这是「和原版数据匹配」的唯一正确来源 —— 原版列表里那条条行程的里程/最高速/
+    /// 起止地址，都是这个接口直接给的，不是客户端拿原始点重算的。
+    func historyTrips(dayStartSec: Int64) throws -> [HistoryTrip] {
+        let bg = String(dayStartSec)
+        let ed = String(dayStartSec + 86400)
+        let body = JB.o([
+            ("tid", .s(tid)),
+            ("bgdt", .s(bg)),
+            ("eddt", .s(ed))
+        ])
+        let r = try send(CarAPI.CODE_TRIPS, bodyJson: body)
+        if !r.ok {
+            throw IllegalState("行程查询被拒 " + r.code + " " + r.msg)
+        }
+        guard let b = r.json?["body"] as? [String: Any] else { return [] }
+
+        var rows: [[String: Any]] = []
+        if let arr = b["rows"] as? [[String: Any]] {
+            rows = arr
+        } else if let dict = b["rows"] as? [String: Any] {
+            for k in dict.keys.sorted() {
+                if let o = dict[k] as? [String: Any] { rows.append(o) }
+            }
+        } else if let arr = b["rows"] as? [Any] {
+            for o in arr {
+                if let d = o as? [String: Any] { rows.append(d) }
+            }
+        }
+
+        var out: [HistoryTrip] = []
+        out.reserveCapacity(rows.count)
+        for row in rows {
+            // 起止时间：edtdt/bgtdt 是「点火/熄火」的完整时刻，bgsdt/edsdt 近似同值。
+            // 优先 edtdt/bgtdt（更精确），缺失退回 edsdt/bgsdt。
+            let startSec = CarAPI.num(row["bgtdt"]) ?? CarAPI.num(row["bgsdt"]) ?? 0
+            let endSec = CarAPI.num(row["edtdt"]) ?? CarAPI.num(row["edsdt"]) ?? 0
+            guard startSec > 0, endSec > 0 else { continue }
+
+            let slat = CarAPI.num(row["bglat"]) ?? 0
+            let slng = CarAPI.num(row["bglng"]) ?? 0
+            let elat = CarAPI.num(row["edlat"]) ?? 0
+            let elng = CarAPI.num(row["edlng"]) ?? 0
+
+            let t = HistoryTrip(
+                startSec: Int64(startSec),
+                endSec: Int64(endSec),
+                startLat: slat,
+                startLng: slng,
+                endLat: elat,
+                endLng: elng,
+                startAddr: (row["bgaddr"] as? String) ?? "",
+                endAddr: (row["edaddr"] as? String) ?? "",
+                odoStart: CarAPI.num(row["bgdis"]) ?? 0,
+                odoEnd: CarAPI.num(row["eddis"]) ?? 0,
+                km: (CarAPI.num(row["trip"]) ?? 0) / 1000.0,
+                topKph: CarAPI.num(row["top"]) ?? 0)
+            out.append(t)
+        }
+
+        // 服务端正序给，保险起见按开始时间再排一次。
+        out.sort { $0.startSec < $1.startSec }
         return out
     }
 
@@ -4822,23 +4918,31 @@ struct LLBStatus: Codable {
         return nil
     }
 
-    /// 1.89：是否已上电（高压接触器吸合 / 车辆已启动）。
+    /// 1.89：是否已上电（高压接触器吸合 / 车辆已启动 READY，可行驶）。
     ///
     /// 1.93 修正：原先把 `accActPos`（实测是油门踏板开度）当「上电档位」，语义错了；
-    /// 行驶中停车等红灯 acc=0 时它还会误判，好在后面电压/电流兜住了。现在只保留两条硬判据：
-    /// 1. 任一充电标志为 1（充电必然上电）；
-    /// 2. 动力电池电压 ≥ 100V（五菱之光 EV 正常约 300V）或电流 ≥ 1A（DC-DC 工作）。
+    /// 行驶中停车等红灯 acc=0 时它还会误判，好在后面电压/电流兜住了。现在只保留硬判据：
+    /// 动力电池电压 ≥ 100V（五菱之光 EV 正常约 300V）或电流 ≥ 1A（DC-DC 工作）。
+    ///
+    /// 2.48 修正：充电时车是熄火锁着的，**不能算「已上电」**。原来 `isCharging → true`
+    /// 和「电压≥100V / 电流≥1A」两条判据在充电时都会误触发（充电时动力电池 300V、
+    /// 电流 9.7A 天然满足），把「熄火锁车充电」误判成「已上电/Ready」。
+    /// 充电状态由 `powerText` 单独表达成「充电中」，不混进「已上电」。
     ///
     /// 注：`statusName`（接口原样返回「补电中」）熄火/行驶中都是「补电中」，实测不可信，已不解析不显示。
     var isPowered: Bool {
-        if isCharging || rechargeStatus == "1" { return true }
+        if isCharging || rechargeStatus == "1" { return false }
         let v = Double(voltage.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         let i = Double(current.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
         return v >= 100 || i >= 1
     }
 
-    /// 上电状态文案（已上电 / 未上电）
-    var powerText: String { return isPowered ? "已上电" : "未上电" }
+    /// 上电状态文案。2.48：充电中优先显示「充电中」（车熄火锁着在补电），
+    /// 不再是「已上电」。
+    var powerText: String {
+        if isCharging || rechargeStatus == "1" { return "充电中" }
+        return isPowered ? "已上电" : "未上电"
+    }
 
     /// 1.93：A（蓝牙/远程）+ B（云端电压电流）双源统一判定：
     /// 充电中优先，其次任一源判上电都算已上电。
@@ -5391,15 +5495,15 @@ final class LLBStore: ObservableObject {
     private var lastCharging: Bool?
     /// 1.93：正在自动重新登录（防止失败后连环重试）
     private var relogging = false
-    /// 1.93：后台轮询定时器（仅前台跑；2.03 起节拍跟页面走：车辆信息页 15 秒，其它页面 60 秒）
+    /// 1.93：后台轮询定时器（仅前台跑；2.03 起节拍跟页面走：车辆信息页 10 秒，其它页面 60 秒）
     private var pollTimer: Timer?
     /// 2.03：车辆信息页当前是否可见。控制轮询档位：
-    /// - 在车辆信息页：15 秒（车机约 10 秒一帧，详情页要跟手）；
+    /// - 在车辆信息页：10 秒（与车机约 10 秒一帧的采集对齐，实测每次都能拿到新帧）；
     /// - 其它页面：60 秒（主页卡片看一眼总览够用，也够触发充电提醒 / 日记 / 估算车速）。
     /// 与蓝牙、通道模式完全无关 —— 菱菱邦 B 账号是纯网络接口，不看蓝牙连没连、也不管「仅蓝牙」。
     private var detailVisible = false
     /// 2.03：当前档位的刷新间隔（秒）
-    private var pollInterval: TimeInterval { detailVisible ? 15 : 60 }
+    private var pollInterval: TimeInterval { detailVisible ? 10 : 60 }
     /// 1.93：上一次 GPS 锚点（算车速用）
     private var lastLat: Double?
     private var lastLng: Double?
@@ -5673,14 +5777,14 @@ final class LLBStore: ObservableObject {
     }
 
     /// 页面出现时调：没读过或超过当前档位间隔就自动读一次
-    /// （1.93：车机约 10 秒一帧，以前 120 秒太旧；2.03：车辆信息页 15 秒，其它页面 60 秒）
+    /// （1.93：车机约 10 秒一帧，以前 120 秒太旧；2.03：车辆信息页 10 秒，其它页面 60 秒）
     func refreshIfStale() {
         guard configured, !loading else { return }
         if status != nil, let t = lastFetch, Date().timeIntervalSince(t) < pollInterval { return }
         refresh()
     }
 
-    /// 2.03：车辆信息页 onAppear / onDisappear 调 —— 进入详情页切 15 秒档，离开切回 60 秒档。
+    /// 2.03：车辆信息页 onAppear / onDisappear 调 —— 进入详情页切 10 秒档，离开切回 60 秒档。
     /// 正在轮询就按新档位重建定时器；在后台（定时器已停）不用管，回前台 `startPolling()` 会按当前档位建。
     func setDetailVisible(_ on: Bool) {
         guard detailVisible != on else { return }
@@ -5691,7 +5795,7 @@ final class LLBStore: ObservableObject {
         }
     }
 
-    /// 2.03：前台轮询 —— 车辆信息页 15 秒一帧；其它页面 60 秒一帧。
+    /// 2.03：前台轮询 —— 车辆信息页 10 秒一帧；其它页面 60 秒一帧。
     /// 只在 App 前台跑，进后台由 `SXKCApp` 调 `stopPolling()` 停掉，不偷跑网络。
     /// 不看蓝牙 / 通道模式：菱菱邦 B 账号和蓝牙无关，只要 App 在前台就按页面档位刷。
     func startPolling() {
@@ -7226,7 +7330,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b23117"
+    static let buildTag = "b2312a"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -10048,6 +10152,44 @@ final class AutoEngine: NSObject, ObservableObject {
         }
     }
 
+    /// 取某一天的**服务端行程列表**（901010）。这是「和原版数据匹配」的正路：
+    /// 原版那一条条的里程/最高速/起止地址都是这个接口直接给的，不是本地拿点重算的。
+    ///
+    /// `dayKey` 形如 "yyyyMMdd"。只读，不会叫车机。
+    /// `done(rows)`：rows 是解析好的行程，空数组也可能是「那天确实没行程」或「没会话」。
+    func syncHistoryTrips(dayKey: String,
+                          done: @escaping ([CarAPI.HistoryTrip]) -> Void) {
+        ensureSession { ok in
+            guard ok else {
+                self.log("⚠ 行程列表：没有有效会话")
+                done([])
+                return
+            }
+            // "yyyyMMdd" → 当天 0 点的 unix 秒
+            let f = DateFormatter()
+            f.dateFormat = "yyyyMMdd"
+            f.locale = Locale(identifier: "en_US_POSIX")
+            f.timeZone = TimeZone.current
+            guard let d = f.date(from: dayKey) else {
+                self.log("⚠ 行程列表：日期键解析失败 " + dayKey)
+                done([])
+                return
+            }
+            let sec = Int64(d.timeIntervalSince1970)
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    let rows = try self.api.historyTrips(dayStartSec: sec)
+                    self.log("· 行程 " + dayKey + "：服务端给了 " + String(rows.count) + " 条")
+                    DispatchQueue.main.async { done(rows) }
+                } catch {
+                    let m = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+                    self.log("✗ 行程 " + dayKey + "：" + m)
+                    DispatchQueue.main.async { done([]) }
+                }
+            }
+        }
+    }
+
     /// 经纬度 → 地名（高德逆地理编码）。
     /// 三条约束：没有 key 不请求；同一点位 5 分钟内不重复请求；失败保持上一次的名字，
     /// 不要把界面清空 —— 用户看到"定位中"闪来闪去比看到一个稍旧的地名更烦。
@@ -10144,7 +10286,8 @@ final class AutoEngine: NSObject, ObservableObject {
         let nowSec = CarAPI.nowMs() / 1000
         if c.sdt > 0 && nowSec - c.sdt <= 180 {
             // 1.77：启动位没置 1 但小电瓶电压 ≥13V 时，变化提醒也按「已启动」口径
-            let voltStarted = voltSaysStarted(c.volt)
+            // 2.48：充电中 DC-DC 补电也会把电压抬到 ≥13V，此时电压兜底失效。
+            let voltStarted = LLBStore.shared.status?.isCharging == true ? false : voltSaysStarted(c.volt)
             trackChanges(src: "云端", armed: c.armed,
                          door: c.doorValid ? c.doorOpen : nil,
                          acc: c.acc || voltStarted, eng: c.eng || voltStarted)
@@ -10687,6 +10830,10 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 实测这台车物理启动（READY）后，云端/BLE 的启动位不一定及时置 1，
     /// 但 DC-DC 一工作，小电瓶电压会从 12.x V 升到 13 V 以上（常见 13.8~14.4）。
     /// 平台给的是「伏 × 10」（125 = 12.5 V），已是小数就原样。
+    ///
+    /// 2.48：充电时 DC-DC 也会给小电瓶补电、把电压抬到 13.8~14.4V，
+    /// 此时电压兜底会把「熄火锁车充电」误判成「已启动/Ready」。所以充电中
+    /// 电压兜底失效，只认 vst 的启动位 eng（真 READY 才会上电）。
     private func voltValue(_ raw: String) -> Double? {
         let t = raw.trimmingCharacters(in: .whitespaces)
         guard let v = Double(t), v > 0 else { return nil }
@@ -10702,7 +10849,9 @@ final class AutoEngine: NSObject, ObservableObject {
 
     /// 1.77：电压兜底只在云端快照够新鲜时生效（5 分钟内），
     /// 否则 App 长时间没联网，车早下电了还拿旧的 13.8V 当成「已启动」。
+    /// 2.48：充电中电压兜底直接失效（见 voltSaysStarted 注释）。
     private func voltStartFallback() -> Bool {
+        if LLBStore.shared.status?.isCharging == true { return false }
         guard let c = car else { return false }
         let now = CarAPI.nowMs()
         if c.fetchedAt > 0 && now - c.fetchedAt > 300_000 { return false }
@@ -12618,7 +12767,8 @@ struct MainView: View {
                 }
             }
             .background(UI.bg.ignoresSafeArea())
-            .sheet(isPresented: $llb.showChargeSheet) {
+            // 2.48：充电详情满屏（fullScreenCover 跨 iOS 14 生效，sheet 在低版本只能半屏）
+            .fullScreenCover(isPresented: $llb.showChargeSheet) {
                 ChargeDetailSheet().appTheme()
             }
             .navigationTitle("")
@@ -14355,6 +14505,9 @@ struct LLBExtraCell: View {
     let item: LLBExtraItem
     let st: LLBStatus
     let trip: String
+    /// 2.48：是否主页。主页 kind=5 格显示「瞬时功耗」（电压×电流估算），
+    /// 详情页仍显示「昨日行驶里程」。默认 false（详情页）。
+    var isHome: Bool = false
     /// 2.04：订阅 A 账号锁态，保证锁车 / 解锁后「车锁状态」格跟着顶部大字一起变
     @ObservedObject private var engine = AutoEngine.shared
 
@@ -14406,6 +14559,21 @@ struct LLBExtraCell: View {
             if a.isEmpty { return "—" }
             return a == "1" ? "已锁车" : "未锁车"
         case 5:
+            // 2.48：主页显示「瞬时功耗」= 电压 × |电流| ÷ 1000（kW），
+            // 详情页仍显示「昨日行驶里程」。车机无原生功率字段
+            // （chargePower 恒空、supportChargePower=0），只能按 V×|I| 估算。
+            if isHome {
+                guard let v = Double(LLBExtraCell.trimmed(st.voltage)),
+                      let a = Double(LLBExtraCell.trimmed(st.current)),
+                      v > 0 else { return "—" }
+                let kw = v * abs(a) / 1000.0
+                if kw >= 0.1 {
+                    return String(format: "%.1f", kw)
+                } else {
+                    // 小功率（<100W）用 W 显示，避免「0.0 kW」看不出数值。
+                    return String(format: "%.0f", kw * 1000)
+                }
+            }
             let t = LLBExtraCell.trimmed(trip)
             return t.isEmpty ? "—" : LLBExtraCell.grouped(t)
         case 6:
@@ -14426,8 +14594,16 @@ struct LLBExtraCell: View {
         let v = valueText
         if v == "—" { return "" }
         switch item.kind {
-        case 0, 5, 6, 7: return "km"
+        case 0, 6, 7: return "km"
         case 1: return "%"
+        case 5:
+            // 2.48：主页瞬时功耗 ≥0.1kW 显示 kW，否则（<100W）显示 W；
+            // 详情页仍是昨日里程，单位 km。
+            if isHome {
+                guard let kw = Double(v) else { return "kW" }
+                return kw >= 0.1 ? "kW" : "W"
+            }
+            return "km"
         default: return ""
         }
     }
@@ -14438,6 +14614,7 @@ struct LLBExtraCell: View {
         switch item.kind {
         case 2:
             if v == "已上电" { return UI.ok }
+            if v == "充电中" { return UI.ok }
             if v == "未上电" { return UI.dim }
             return UI.text
         case 3:
@@ -14453,9 +14630,15 @@ struct LLBExtraCell: View {
         }
     }
 
+    /// 2.48：主页 kind=5 格标签显示「瞬时功耗」，其它用 item.label 原样。
+    private var displayLabel: String {
+        if isHome && item.kind == 5 { return "瞬时功耗" }
+        return item.label
+    }
+
     var body: some View {
         VStack(spacing: 3) {
-            Text(item.label)
+            Text(displayLabel)
                 .font(.system(size: 10.5))
                 .foregroundColor(UI.dim)
                 .lineLimit(1)
@@ -14509,6 +14692,8 @@ struct LLBGrid9: View {
 struct LLBGrid8: View {
     let st: LLBStatus
     let trip: String
+    /// 2.48：是否主页（主页 kind=5 显示瞬时功耗，详情页显示昨日里程）。
+    var isHome: Bool = false
     var spacing: CGFloat = 14
     var colSpacing: CGFloat = 10
 
@@ -14519,7 +14704,7 @@ struct LLBGrid8: View {
                     let w = (geo.size.width - colSpacing * 3) / 4
                     HStack(alignment: .top, spacing: colSpacing) {
                         ForEach(0..<4, id: \.self) { c in
-                            LLBExtraCell(item: LLBExtraItem.all[r * 4 + c], st: st, trip: trip)
+                            LLBExtraCell(item: LLBExtraItem.all[r * 4 + c], st: st, trip: trip, isHome: isHome)
                                 .frame(width: w, alignment: .leading)
                         }
                     }
@@ -14570,7 +14755,7 @@ struct VehicleInfoCard: View {
             if llb.configured, let st = llb.status {
                 LLBGrid9(st: st, spacing: 10, colSpacing: 8)
                 Rectangle().fill(UI.line).frame(height: 1)
-                LLBGrid8(st: st, trip: llb.yesterdayTrip, spacing: 10, colSpacing: 8)
+                LLBGrid8(st: st, trip: llb.yesterdayTrip, isHome: true, spacing: 10, colSpacing: 8)
             } else if llb.configured {
                 Text(llb.loading ? "正在读取车辆信息…" : (llb.note.isEmpty ? "点一下读取车辆信息与预约充电" : llb.note))
                     .font(.system(size: 12))
@@ -14630,7 +14815,7 @@ struct VehicleInfoPage: View {
                                 .cancel(Text("返回"))
                             ])
             }
-            .sheet(isPresented: $showCharge) {
+            .fullScreenCover(isPresented: $showCharge) {
                 ChargeDetailSheet().appTheme()
             }
         }
@@ -14642,7 +14827,7 @@ struct VehicleInfoPage: View {
                 llb.showChargeSheet = false
                 showCharge = true
             }
-            // 2.03：本页是唯一需要 15 秒轮询的地方；离开时 onDisappear 切回 60 秒档
+            // 2.03：本页是唯一需要 10 秒轮询的地方；离开时 onDisappear 切回 60 秒档
             llb.setDetailVisible(true)
             llb.refreshIfStale()
         }
@@ -15455,12 +15640,6 @@ struct ChargeDetailSheet: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Capsule()
-                .fill(UI.line)
-                .frame(width: 36, height: 4)
-                .padding(.top, 8)
-                .padding(.bottom, 10)
-
             HStack {
                 Text("充电详情")
                     .font(.system(size: 17, weight: .bold))
@@ -15480,6 +15659,7 @@ struct ChargeDetailSheet: View {
                 .buttonStyle(PlainButtonStyle())
             }
             .padding(.horizontal, 18)
+            .padding(.top, 16)
             .padding(.bottom, 10)
 
             ScrollView {
@@ -15547,12 +15727,6 @@ struct ChargeDetailSheet: View {
                             }
                             .padding(.top, 14)
                         }
-                    }
-
-                    if isCharging {
-                        footnote("充电功率按 电压×电流 估算（车机未直接上报）；剩余时间为车机估算，车辆信息页每 15 秒刷新一次（其它页面每 60 秒）。")
-                    } else {
-                        footnote("当前未在充电：充电类型、充电功率、剩余时间不推算；上方电压 / 电流是动力电池实时读数（上电后 DC-DC 工作也会有读数）。")
                     }
 
                     if !llb.note.isEmpty && llb.note.hasPrefix("✗") {
@@ -15638,15 +15812,6 @@ struct ChargeDetailSheet: View {
                 .minimumScaleFactor(0.8)
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func footnote(_ s: String) -> some View {
-        Text(s)
-            .font(.system(size: 10.5))
-            .foregroundColor(UI.dim)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 4)
-            .fixedSize(horizontal: false, vertical: true)
     }
 }
 
@@ -15845,7 +16010,7 @@ final class TrackStore {
     ///
     /// 老数据（没有电压，1.40 及以前）退回「时间间隔 > gapSec」切。
     /// 返回的行程按时间正序（当天第一条在前）。
-    func trips(day key: String, gapSec: Double = 600) -> [Trip] {
+    func trips(day key: String, gapSec: Double = 1200) -> [Trip] {
         let all = loadPts(fileURL(key))
         guard all.count >= 2 else { return [] }
 
@@ -15865,16 +16030,37 @@ final class TrackStore {
         var cur: [Pt] = [all[0]]
 
         if hasVolt {
-            // 按「点火/熄火」切：相邻两点，电压从 >=130 掉到 <=129 是熄火，
-            // 一段行程 = 从「点火点」开始，到「熄火点」结束。
-            // 我们在「熄火 → 点火」跳变处（下一趟开始）切新的一段。
+            // 2.46：切分 = 「熄火→点火」或「静止持续超阈值」二选一触发。
+            // 只按电压切会把「没熄火但怠速停 1.5 小时」连成一条大行程（原版会切）。
+            // 所以补一条：速度 < 5（静止）持续超过 gapSec 秒，也当作一段结束。
+            var staticSince = -1.0   // 本次静止开始的时刻（毫秒）；-1 表示当前在移动
             for i in 1..<all.count {
                 let prevOn = all[i - 1].volt >= 130
                 let curOn = all[i].volt >= 130
-                // 熄火(<=129) → 点火(>=130)：新一趟开始，切段。
+                let staticNow = all[i].kph < 5
+
+                // 静止计时：进入静止记起点，回到移动就清零。
+                if staticNow {
+                    if staticSince < 0 { staticSince = Double(all[i - 1].ts) }
+                } else {
+                    staticSince = -1
+                }
+
+                // 触发切段的两类情况：
+                // (a) 熄火(<=129) → 点火(>=130)：新一趟开始；
+                // (b) 静止持续超过 gapSec 秒（车停着没熄火，也要断开）。
+                var split = false
                 if !prevOn, curOn, !cur.isEmpty {
+                    split = true
+                } else if staticSince >= 0 {
+                    let dur = (Double(all[i].ts) - staticSince) / 1000.0
+                    if dur > gapSec { split = true }
+                }
+
+                if split {
                     groups.append(cur)
                     cur = [all[i]]
+                    staticSince = -1
                 } else {
                     cur.append(all[i])
                 }
@@ -16266,10 +16452,13 @@ final class FenceStore {
 final class CarPoint: NSObject, MKAnnotation {
     @objc dynamic var coordinate: CLLocationCoordinate2D
     var title: String?
+    /// "mine"=我的车（主页/地图定位）；"replay"=历史轨迹回放的小车；"start"/"end"=起终点标记。
+    var kind: String = "mine"
 
-    init(_ c: CLLocationCoordinate2D, _ t: String) {
+    init(_ c: CLLocationCoordinate2D, _ t: String, kind: String = "mine") {
         coordinate = c
         title = t
+        self.kind = kind
         super.init()
     }
 }
@@ -16284,7 +16473,7 @@ final class CarPinView: MKAnnotationView {
         backgroundColor = .clear
         centerOffset = CGPoint(x: 0, y: 14)
         if let p = annotation as? CarPoint {
-            image = CarPinView.makeImage(p.title ?? "")
+            image = CarPinView.makeImage(p.title ?? "", replay: p.kind == "replay")
         }
     }
 
@@ -16296,11 +16485,28 @@ final class CarPinView: MKAnnotationView {
         centerOffset = CGPoint(x: 0, y: 14)
     }
 
-    func setName(_ s: String) {
-        image = CarPinView.makeImage(s)
+    func setName(_ s: String, replay: Bool = false) {
+        image = CarPinView.makeImage(s, replay: replay)
     }
 
-    static func makeImage(_ name: String) -> UIImage {
+    static func makeImage(_ name: String, replay: Bool = false) -> UIImage {
+        // 回放小车：纯小车图标（不带名字标签），尺寸更小，贴近原版地图上的车标。
+        if replay {
+            let s: CGFloat = 34
+            let renderer = UIGraphicsImageRenderer(size: CGSize(width: s, height: s))
+            return renderer.image { _ in
+                let green = UIColor(red: 0.10, green: 0.66, blue: 0.34, alpha: 1.0)
+                let box = CGRect(x: 0, y: 0, width: s, height: s)
+                let path = UIBezierPath(roundedRect: box, cornerRadius: 9)
+                green.setFill(); path.fill()
+                UIColor.white.setStroke(); path.lineWidth = 2; path.stroke()
+                if let icon = UIImage(systemName: "car.fill")?
+                    .withTintColor(.white, renderingMode: .alwaysOriginal) {
+                    icon.draw(in: CGRect(x: 6, y: 6, width: s - 12, height: s - 12))
+                }
+            }
+        }
+
         let w: CGFloat = 180
         let h: CGFloat = 64
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: w, height: h))
@@ -16403,17 +16609,17 @@ struct MapCanvas: UIViewRepresentable {
         if mv.mapType != want { mv.mapType = want }
         if mv.showsTraffic != traffic { mv.showsTraffic = traffic }
 
-        // 1. 车标
+        // 1. 车标（我的车）。kind 区分：只找 "mine" 的，别把回放车当我的车。
         var pin: CarPoint?
         for a in mv.annotations {
-            if let p = a as? CarPoint { pin = p; break }
+            if let p = a as? CarPoint, p.kind == "mine" { pin = p; break }
         }
         if let p = center {
             if let a = pin {
                 if a.title != name { a.title = name; (mv.view(for: a) as? CarPinView)?.setName(name) }
                 if !same(a.coordinate, p) { a.coordinate = p }
             } else {
-                mv.addAnnotation(CarPoint(p, name))
+                mv.addAnnotation(CarPoint(p, name, kind: "mine"))
             }
         }
 
@@ -16483,20 +16689,28 @@ struct MapCanvas: UIViewRepresentable {
             }
         }
 
-        // 7. 回放点（一个小圆，跟着进度走）
+        // 7. 回放点（绿色小汽车，跟着进度走）。用 annotation 而不是圆点，
+        //    这样回放时能看见一辆车沿轨迹移动，和原版一致。
         var dotKey = "off"
         if let d = replayDot {
             dotKey = String(format: "%.6f,%.6f", d.latitude, d.longitude)
         }
         if dotKey != c.lastDotKey {
             c.lastDotKey = dotKey
-            for o in mv.overlays {
-                if let ci = o as? MKCircle, ci.title == "replay" { mv.removeOverlay(ci) }
+            // 找到现有的回放车
+            var rp: CarPoint?
+            for a in mv.annotations {
+                if let p = a as? CarPoint, p.kind == "replay" { rp = p; break }
             }
             if let d = replayDot {
-                let ci = MKCircle(center: d, radius: 16)
-                ci.title = "replay"
-                mv.addOverlay(ci)
+                if let a = rp {
+                    a.coordinate = d
+                } else {
+                    mv.addAnnotation(CarPoint(d, "", kind: "replay"))
+                }
+            } else if let a = rp {
+                // 离开回放页，撤掉回放车
+                mv.removeAnnotation(a)
             }
         }
 
@@ -16530,25 +16744,22 @@ struct MapCanvas: UIViewRepresentable {
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
             guard let p = annotation as? CarPoint else { return nil }
-            let id = "carPin"
+            let id = (p.kind == "replay") ? "replayPin" : "carPin"
             if let v = mapView.dequeueReusableAnnotationView(withIdentifier: id) as? CarPinView {
                 v.annotation = p
-                v.setName(p.title ?? "")
+                v.setName(p.title ?? "", replay: p.kind == "replay")
                 return v
             }
-            return CarPinView(annotation: p, reuseIdentifier: id)
+            let v = CarPinView(annotation: p, reuseIdentifier: id)
+            if p.kind == "replay" {
+                v.centerOffset = .zero
+            }
+            return v
         }
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let c = overlay as? MKCircle {
                 let r = MKCircleRenderer(circle: c)
-                if c.title == "replay" {
-                    // 回放点：橘黄色实心小圆
-                    r.strokeColor = UIColor(red: 0.98, green: 0.62, blue: 0.04, alpha: 1.0)
-                    r.fillColor = UIColor(red: 0.98, green: 0.62, blue: 0.04, alpha: 0.85)
-                    r.lineWidth = 2
-                    return r
-                }
                 // 围栏：原版颜色是 00FF00 描边 + 淡填充
                 r.strokeColor = UIColor(red: 0.13, green: 0.77, blue: 0.37, alpha: 0.95)
                 r.fillColor = UIColor(red: 0.13, green: 0.77, blue: 0.37, alpha: 0.12)
@@ -17894,6 +18105,11 @@ struct HistoryPage: View {
     // 点开的是第几条（nil = 没点开，还在列表）。
     @State private var opened: Int? = nil
 
+    // 2.47：服务端真行程（901010）。列表里那「一条一条」的里程/最高速/起止地址
+    // 用它直接展示 —— 和原版数据完全对齐，不再是本地电压+静止阈值切出来的近似。
+    @State private var svcTrips: [CarAPI.HistoryTrip] = []
+    @State private var svcLoaded = false
+
     // 逆地理结果缓存，key 是「天 + 起止标记」。
     @State private var places: [String: String] = [:]
 
@@ -17988,7 +18204,18 @@ struct HistoryPage: View {
 
     private var tripList: some View {
         ScrollView {
-            if trips.isEmpty {
+            if !svcLoaded && svcTrips.isEmpty {
+                // 2.47：服务端行程还没回来，先给个读取态，别闪"没有行程"
+                VStack(spacing: 10) {
+                    ProgressView()
+                        .progressViewStyle(CircularProgressViewStyle())
+                    Text("正在读取行程…")
+                        .font(.system(size: 13))
+                        .foregroundColor(UI.dim)
+                }
+                .padding(.top, 40)
+                .frame(maxWidth: .infinity)
+            } else if svcTrips.isEmpty && trips.isEmpty {
                 VStack(spacing: 10) {
                     Image(systemName: "map.fill")
                         .font(.system(size: 30))
@@ -18003,6 +18230,15 @@ struct HistoryPage: View {
                 }
                 .padding(.top, 40)
                 .frame(maxWidth: .infinity)
+            } else if !svcTrips.isEmpty {
+                // 2.47：服务端行程（901010），一条条和原版对上
+                VStack(spacing: 12) {
+                    ForEach(svcTrips.indices, id: \.self) { i in
+                        svcTripCard(i, svcTrips[i])
+                    }
+                    footNote
+                }
+                .padding(14)
             } else {
                 VStack(spacing: 12) {
                     ForEach(trips.indices, id: \.self) { i in
@@ -18012,6 +18248,67 @@ struct HistoryPage: View {
                 }
                 .padding(14)
             }
+        }
+    }
+
+    /// 2.47：服务端行程卡片。里程/最高速/起止地址直接用 901010 给的，不再本地重算。
+    private func svcTripCard(_ i: Int, _ t: CarAPI.HistoryTrip) -> some View {
+        return Button {
+            openSvcTrip(i)
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                // 第一行：序号 + 开始时间
+                HStack(spacing: 6) {
+                    Text("第\(i + 1)段")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(UI.bad)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(UI.bad.opacity(0.12))
+                        .clipShape(Capsule())
+                    Text(mpStamp(t.startSec * 1000))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(UI.text)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundColor(UI.dim)
+                }
+
+                // 第二行：里程 / 时长 / 均速 / 最高速（照原版带标签）
+                HStack(spacing: 0) {
+                    statCell("flag.fill", svcKmText(t), UI.text)
+                    statCell("clock", svcDurText(t), UI.text)
+                    statCell("speedometer", svcAvgText(t), UI.text, tag: "平均")
+                    statCell("exclamationmark.circle.fill", svcMaxText(t), UI.bad, tag: "最高")
+                }
+
+                Rectangle().fill(UI.line).frame(height: 1)
+
+                // 第三行：起止地址（服务端逆地理好的，直接展示，不用本地再反查）
+                VStack(alignment: .leading, spacing: 4) {
+                    svcPlaceLine("起", t.startAddr)
+                    svcPlaceLine("止", t.endAddr)
+                }
+            }
+            .padding(12)
+            .background(UI.card)
+            .cornerRadius(11)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PlainButtonStyle())
+    }
+
+    private func svcPlaceLine(_ prefix: String, _ addr: String) -> some View {
+        HStack(alignment: .top, spacing: 0) {
+            Text(prefix + "：")
+                .font(.system(size: 12))
+                .foregroundColor(UI.dim)
+            Text(addr.isEmpty ? "--" : addr)
+                .font(.system(size: 12))
+                .foregroundColor(addr.isEmpty ? UI.dim : UI.text)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
         }
     }
 
@@ -18097,18 +18394,37 @@ struct HistoryPage: View {
 
     // MARK: 单条回放页
 
+    /// 2.47：整屏回放 —— 原版 mapHistoryList 是 750×1200 的整屏地图，
+    /// 底部悬浮播放条。之前是 260pt 小卡片，小车几乎"没在动"，观感差。
+    /// 这里改成整屏 MapCanvas + 悬浮在底部的播放条，小车沿轨迹移动清晰可见。
     private var replayPage: some View {
-        VStack(spacing: 0) {
-            mapBox
+        ZStack(alignment: .bottom) {
+            MapCanvas(center: nil,
+                      name: carTitle,
+                      follow: false,
+                      recenter: 0,
+                      rings: [],
+                      track: pts,
+                      route: [],
+                      mine: nil,
+                      focusMine: 0,
+                      replayDot: curCoord,
+                      satellite: false,
+                      traffic: false,
+                      fit: pts)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .clipped()
+                .ignoresSafeArea(edges: .bottom)
+
             replayBar
-            Spacer(minLength: 0)
+                .padding(.horizontal, 12)
+                .padding(.bottom, 10)
         }
-        .padding(14)
     }
 
     // MARK: 地图（「切换」之后）
 
-    private var mapBox: some View {
+    private func mapBox(replay: Bool = false) -> some View {
         MapCanvas(center: nil,
                   name: carTitle,
                   follow: false,
@@ -18118,7 +18434,7 @@ struct HistoryPage: View {
                   route: [],
                   mine: nil,
                   focusMine: 0,
-                  replayDot: curCoord,
+                  replayDot: replay ? curCoord : nil,
                   satellite: false,
                   traffic: false,
                   fit: pts)
@@ -18286,6 +18602,31 @@ struct HistoryPage: View {
         return days[sel]
     }
 
+    // 2.47：服务端行程的四项文本。里程/最高速直接用 901010 给的（最准），
+    // 时长 = 熄火−点火，均速 = 里程÷时长。
+    private func svcKmText(_ t: CarAPI.HistoryTrip) -> String {
+        guard t.km > 0.01 else { return "—" }
+        return String(format: "%.1fKM", t.km)
+    }
+
+    private func svcDurText(_ t: CarAPI.HistoryTrip) -> String {
+        let sec = t.endSec - t.startSec
+        guard sec > 0 else { return "--" }
+        return String(sec / 60) + "分" + String(sec % 60) + "秒"
+    }
+
+    private func svcAvgText(_ t: CarAPI.HistoryTrip) -> String {
+        let sec = t.endSec - t.startSec
+        guard sec > 0, t.km > 0.01 else { return "--" }
+        let avg = t.km / (Double(sec) / 3600.0)
+        return String(format: "%.1fKM/H", avg)
+    }
+
+    private func svcMaxText(_ t: CarAPI.HistoryTrip) -> String {
+        guard t.topKph > 0.5 else { return "--" }
+        return String(format: "%.0fKM/H", t.topKph)
+    }
+
     private func tripKmText(_ t: TrackStore.Trip) -> String {
         // 2.45：恢复 A 轨迹累加里程（有数字，不再全「—」）。
         // 这是 GPS 轨迹长度估算值，会和车机里程表有 ±10~30% 漂移，
@@ -18395,18 +18736,70 @@ struct HistoryPage: View {
         pts = out
     }
 
+    /// 2.47：点开一条服务端行程。回放画线用的还是当天的原始点（901011 那份），
+    /// 但只框进这条行程的时间窗内（点火 ~ 熄火）的那些点，让小车沿这条跑。
+    private func openSvcTrip(_ i: Int) {
+        guard i >= 0, i < svcTrips.count else { return }
+        let t = svcTrips[i]
+        opened = i
+        stopTimer()
+        playing = false
+        idx = 0
+
+        // 用这条行程的时间窗（秒）从当天原始点里筛出属于这段的点。
+        let startMs = t.startSec * 1000
+        let endMs = t.endSec * 1000
+        let dayPts = raw  // 已经是当天全部点（loadDay 里填的）
+        var seg: [TrackStore.Pt] = []
+        for p in dayPts {
+            if p.ts >= startMs - 1000 && p.ts <= endMs + 1000 {
+                seg.append(p)
+            }
+        }
+        // 时间窗内没点到（可能没同步当天原始点）→ 退回用起止两点连一条线，
+        // 至少能让用户看到这段的起止位置，而不是空白。
+        if seg.count < 2 {
+            var p0 = TrackStore.Pt(lat: t.startLat, lng: t.startLng,
+                                   ts: startMs, kph: 0, volt: 0)
+            var p1 = TrackStore.Pt(lat: t.endLat, lng: t.endLng,
+                                   ts: endMs, kph: t.topKph, volt: 0)
+            if t.startLat == 0 || t.startLng == 0 { p0 = p1 }
+            if t.endLat == 0 || t.endLng == 0 { p1 = p0 }
+            seg = [p0, p1]
+        }
+        raw = seg
+        var out: [CLLocationCoordinate2D] = []
+        out.reserveCapacity(seg.count)
+        for p in seg {
+            out.append(MapGeo.display(lat: p.lat, lng: p.lng))
+        }
+        pts = out
+    }
+
     private func closeTrip() {
         opened = nil
         stopTimer()
         playing = false
         // 回到列表后，把地图模式用的整段线恢复成当天全部点。
-        loadDay()
+        // 注意：这里不重新拉服务端行程（svcTrips 还在），只把回放用的
+        // raw/pts 从「这一段」恢复成「当天全部」。
+        guard let d = cur else { return }
+        raw = TrackStore.shared.points(day: d.key)
+        var out: [CLLocationCoordinate2D] = []
+        out.reserveCapacity(raw.count)
+        for p in raw {
+            out.append(MapGeo.display(lat: p.lat, lng: p.lng))
+        }
+        pts = out
     }
 
     private func tripTitle(_ i: Int) -> String {
+        // 2.47：优先服务端行程；回退到本地切条
+        if i >= 0, i < svcTrips.count {
+            return "第\(i + 1)段 " + mpStamp(svcTrips[i].startSec * 1000)
+        }
         guard i >= 0, i < trips.count else { return "行程回放" }
-        let t = trips[i]
-        return "第\(i + 1)段 " + mpStamp(t.startAt)
+        return "第\(i + 1)段 " + mpStamp(trips[i].startAt)
     }
 
     private func load() {
@@ -18425,6 +18818,8 @@ struct HistoryPage: View {
             raw = []
             pts = []
             trips = []
+            svcTrips = []
+            svcLoaded = false
             return
         }
         trips = TrackStore.shared.trips(day: d.key)
@@ -18440,6 +18835,13 @@ struct HistoryPage: View {
         for (i, t) in trips.enumerated() {
             if let a = t.pts.first { askPlace(d.key + "-t" + String(i), 0, a.lat, a.lng) }
             if let b = t.pts.last { askPlace(d.key + "-t" + String(i), 1, b.lat, b.lng) }
+        }
+        // 2.47：拉服务端真行程（901010）—— 列表里那一条条和原版对齐的关键。
+        svcTrips = []
+        svcLoaded = false
+        e.syncHistoryTrips(dayKey: d.key) { rows in
+            self.svcTrips = rows
+            self.svcLoaded = true
         }
         e.log("▶ 历史轨迹 " + d.key + " 共 " + String(trips.count) + " 段 / "
               + String(raw.count) + " 点")
