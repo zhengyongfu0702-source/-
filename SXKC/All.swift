@@ -6216,7 +6216,7 @@ final class LLBStore: ObservableObject {
             chargeStartLat = Double(st.lat.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             chargeStartLng = Double(st.lng.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             startChargeRecord()
-            AutoEngine.shared.log("· 充电记录补锚点 · 起始 %.2f 度", chargeStartKwh)
+            AutoEngine.shared.log(String(format: "· 充电记录补锚点 · 起始 %.2f 度", chargeStartKwh))
         }
         // 结束 / 充满
         if !now && prev == true {
