@@ -7627,7 +7627,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2316a"
+    static let buildTag = "b2316b"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -14919,8 +14919,9 @@ struct LLBExtraCell: View {
                 guard !st.isCharging,
                       let v = Double(LLBExtraCell.trimmed(st.voltage)),
                       let a = Double(LLBExtraCell.trimmed(st.current)),
-                      v > 0 else { return "—" }
+                      v > 0, a != 0 else { return "—" }
                 let kw = v * abs(a) / 1000.0
+                if kw < 0.001 { return "—" }   // 熄火锁车时电流为 0，别显示 0
                 if kw >= 0.1 {
                     return String(format: "%.1f", kw)
                 } else {
@@ -20127,13 +20128,10 @@ struct EnergyView: View {
     @State private var showCostInput = false
     /// 汇总区间：周 / 月 / 年 / 全部
     @State private var span: Span = .week
-    /// 2.35：正在查看详情的充电记录
-    @State private var selectedRecord: ChargeRecord?
-    /// 2.36：补录充电的弹层与输入
-    @State private var showManualRecord = false
-    @State private var manualDate = Date()
-    @State private var manualKwh = ""
-    @State private var manualCost = ""
+    /// 2.52：时段选择弹层（按钮点开选区间）
+    @State private var showRangePicker = false
+    /// 2.52：充电记录弹层（点「充电度数」卡片打开）
+    @State private var showChargeRecords = false
     /// 2.48：自定义时段的起止时间（默认「本周」跨度，方便用户在此基础上微调）
     @State private var customStart = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
     @State private var customEnd = Date()
@@ -20165,8 +20163,6 @@ struct EnergyView: View {
                     todayBlock
                     Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 18)
                     summaryBlock
-                    Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 18)
-                    chargeRecordsBlock
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 30)
@@ -20191,21 +20187,38 @@ struct EnergyView: View {
                 }
             }
         }
-        .sheet(item: $selectedRecord) { rec in
-            ChargeRecordDetailView(record: rec, llb: llb)
+        .sheet(isPresented: $showRangePicker) {
+            RangePickerSheet(currentSpan: span,
+                             start: customStart,
+                             end: customEnd) { result in
+                applyRange(result)
+            }
         }
-        .sheet(isPresented: $showManualRecord) {
-            ManualRecordSheet(llb: llb)
+        .sheet(isPresented: $showChargeRecords) {
+            ChargeRecordsSheet(llb: llb)
         }
     }
 
     @Environment(\.presentationMode) private var pm
 
-    private func openManualRecord() {
-        manualDate = Date()
-        manualKwh = ""
-        manualCost = ""
-        showManualRecord = true
+    /// 2.52：应用时段选择弹层返回的结果
+    private func applyRange(_ result: RangePickerResult) {
+        switch result {
+        case .span(let s):
+            span = s
+        case .custom(let start, let end):
+            span = .custom
+            customStart = start
+            customEnd = end
+        }
+    }
+
+    /// 2.52：短日期格式（MM-dd），用于自定义时段展示
+    private func shortDate(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd"
+        return f.string(from: d)
     }
 
     // MARK: 今日
@@ -20308,47 +20321,48 @@ struct EnergyView: View {
 
     private var summaryBlock: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 6) {
+            // 标题行 + 区间小按钮（点开弹时段选择层）
+            HStack(spacing: 8) {
                 Text("汇总")
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundColor(UI.text)
                 Spacer()
-                Picker("区间", selection: $span) {
-                    ForEach(Span.allCases) { s in
-                        Text(s.rawValue).tag(s)
+                Button(action: { showRangePicker = true }) {
+                    HStack(spacing: 4) {
+                        Text(span.rawValue)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundColor(UI.accent)
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(UI.accent)
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(UI.accent.opacity(0.10))
+                    .clipShape(Capsule())
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 260)
+                .buttonStyle(.plain)
             }
 
-            // 2.48：自定义时段 —— 显示起止时间选择器
+            // 自定义时段：显示当前起止时间（点击可重新打开弹层调整）
             if span == .custom {
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
-                        Text("起")
+                Button(action: { showRangePicker = true }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "calendar")
                             .font(.system(size: 12))
                             .foregroundColor(UI.dim)
-                        DatePicker("", selection: $customStart, displayedComponents: [.date, .hourAndMinute])
-                            .labelsHidden()
-                            .datePickerStyle(.compact)
+                        Text(shortDate(customStart) + "  ~  " + shortDate(customEnd))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundColor(UI.text)
                         Spacer()
-                        Text("止")
-                            .font(.system(size: 12))
-                            .foregroundColor(UI.dim)
-                        DatePicker("", selection: $customEnd, displayedComponents: [.date, .hourAndMinute])
-                            .labelsHidden()
-                            .datePickerStyle(.compact)
                     }
-                    .padding(10)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(UI.card)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(UI.line, lineWidth: 1))
-                    Text("按采样点还原该时段（约 10 分钟一条）；耗电 = 剩余度数降幅，充电 = 剩余度数升幅，里程 = 总里程表差值。")
-                        .font(.system(size: 10.5))
-                        .foregroundColor(UI.dim)
-                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .buttonStyle(.plain)
             }
 
             let days = filteredDays
@@ -20359,7 +20373,11 @@ struct EnergyView: View {
 
             HStack(spacing: 10) {
                 summaryCell(title: "充电费用", value: cost > 0 ? String(format: "%.2f", cost) : "—", unit: "元", color: UI.orange)
-                summaryCell(title: "充电度数", value: charged > 0 ? String(format: "%.2f", charged) : "—", unit: "度", color: UI.ok)
+                // 充电度数：可点击，点开充电记录明细
+                Button(action: { showChargeRecords = true }) {
+                    summaryCellBody(title: "充电度数", value: charged > 0 ? String(format: "%.2f", charged) : "—", unit: "度", color: UI.ok, showsArrow: true)
+                }
+                .buttonStyle(.plain)
             }
             HStack(spacing: 10) {
                 summaryCell(title: "行驶里程", value: km > 0 ? String(format: "%.1f", km) : "—", unit: "km", color: UI.accent)
@@ -20369,10 +20387,23 @@ struct EnergyView: View {
     }
 
     private func summaryCell(title: String, value: String, unit: String, color: Color) -> some View {
+        summaryCellBody(title: title, value: value, unit: unit, color: color, showsArrow: false)
+    }
+
+    /// 汇总卡片本体；showsArrow = true 时右上角加个小箭头，提示可点击。
+    private func summaryCellBody(title: String, value: String, unit: String, color: Color, showsArrow: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 12))
-                .foregroundColor(UI.dim)
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.dim)
+                Spacer()
+                if showsArrow {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(UI.dim)
+                }
+            }
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
                     .font(.system(size: 22, weight: .semibold, design: .rounded))
@@ -20451,63 +20482,100 @@ struct EnergyView: View {
         return [EnergyDay(day: day, km: km, usedKwh: used, chargedKwh: charged, chargedCost: 0)]
     }
 
-    // MARK: 充电记录（每次充电一条）
+}
 
-    private var chargeRecordsBlock: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 6) {
-                Text("充电记录")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundColor(UI.text)
-                Text("每次充电")
-                    .font(.system(size: 11))
-                    .foregroundColor(UI.dim)
-                Spacer()
-                Button(action: { openManualRecord() }) {
+/// 2.52：充电记录列表（点「充电度数」卡片弹开）。
+/// 逐条列出每次充电，支持补录、点单条看详情。
+struct ChargeRecordsSheet: View {
+    @ObservedObject var llb: LLBStore
+    @State private var selectedRecord: ChargeRecord?
+    @State private var showManualRecord = false
+
+    var body: some View {
+        NavigationView {
+            ScrollView(.vertical, showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 10) {
+                    if llb.chargeRecords.isEmpty {
+                        VStack(spacing: 10) {
+                            Image(systemName: "bolt.circle")
+                                .font(.system(size: 44))
+                                .foregroundColor(UI.dim)
+                            Text("还没有充电记录")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundColor(UI.text)
+                            Text("每次充电结束时，这里会自动记下时间、充入度数和充电位置；漏记的可以点右上角「补录」手动加一条。")
+                                .font(.system(size: 12))
+                                .foregroundColor(UI.dim)
+                                .multilineTextAlignment(.center)
+                                .lineSpacing(3)
+                        }
+                        .frame(maxWidth: .infinity)
+                        .padding(.top, 80)
+                        .padding(.horizontal, 24)
+                    } else {
+                        VStack(spacing: 0) {
+                            ForEach(llb.chargeRecords.reversed()) { rec in
+                                Button(action: { selectedRecord = rec }) {
+                                    ChargeRecordRow(rec: rec, llb: llb)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .background(UI.card)
+                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(UI.line, lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 24)
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("充电记录")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarItems(
+                leading: Button("关闭") { pm.wrappedValue.dismiss() }
+                    .font(.system(size: 14))
+                    .foregroundColor(UI.dim),
+                trailing: Button(action: { showManualRecord = true }) {
                     HStack(spacing: 3) {
                         Image(systemName: "plus.circle.fill")
                             .font(.system(size: 14))
                         Text("补录")
-                            .font(.system(size: 13, weight: .medium))
+                            .font(.system(size: 14, weight: .medium))
                     }
                     .foregroundColor(UI.accent)
                 }
-            }
-
-            if llb.chargeRecords.isEmpty {
-                Text("还没有充电记录。每次充电结束时，这里会自动记下时间、充入度数和充电位置；漏记的可以点右上角「补录」手动加一条。")
-                    .font(.system(size: 12))
-                    .foregroundColor(UI.dim)
-                    .lineSpacing(3)
-                    .padding(.vertical, 10)
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(llb.chargeRecords.reversed()) { rec in
-                        Button(action: { selectedRecord = rec }) {
-                            chargeRecordRow(rec)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-                .background(UI.card)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .stroke(UI.line, lineWidth: 1)
-                )
-            }
+            )
+        }
+        .navigationViewStyle(.stack)
+        .sheet(item: $selectedRecord) { rec in
+            ChargeRecordDetailView(record: rec, llb: llb)
+        }
+        .sheet(isPresented: $showManualRecord) {
+            ManualRecordSheet(llb: llb)
         }
     }
 
-    private func chargeRecordRow(_ rec: ChargeRecord) -> some View {
+    @Environment(\.presentationMode) private var pm
+}
+
+/// 2.52：单条充电记录行（列表用）。
+private struct ChargeRecordRow: View {
+    let rec: ChargeRecord
+    let llb: LLBStore
+
+    var body: some View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(recordTitle(rec))
+                        Text(title)
                             .font(.system(size: 13, weight: .semibold))
                             .foregroundColor(UI.text)
-                        // 2.48：进行中的充电（插枪后未结束）标一个「充电中」小标签
                         if rec.isInProgress {
                             Text("充电中")
                                 .font(.system(size: 10, weight: .medium))
@@ -20516,9 +20584,7 @@ struct EnergyView: View {
                                 .padding(.vertical, 2)
                                 .background(UI.ok.opacity(0.12))
                                 .clipShape(Capsule())
-                        }
-                        // 2.37：快/慢充小标签（挪到左侧，与标题并排）
-                        if !rec.isInProgress {
+                        } else {
                             Text(rec.chargeTypeText)
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundColor(rec.chargeType == 1 ? UI.orange : UI.accent)
@@ -20528,7 +20594,7 @@ struct EnergyView: View {
                                 .clipShape(Capsule())
                         }
                     }
-                    Text(recordSubtitle(rec))
+                    Text(subtitle)
                         .font(.system(size: 11))
                         .foregroundColor(UI.dim)
                         .lineLimit(1)
@@ -20551,16 +20617,14 @@ struct EnergyView: View {
         }
     }
 
-    /// 标题：MM-dd HH:mm 起
-    private func recordTitle(_ rec: ChargeRecord) -> String {
+    private var title: String {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "MM-dd HH:mm"
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(rec.startAt)))
     }
 
-    /// 副标题：充 X 度 · 位置（无位置时只留度数说明）
-    private func recordSubtitle(_ rec: ChargeRecord) -> String {
+    private var subtitle: String {
         var parts: [String] = []
         if rec.startKwh > 0 { parts.append(String(format: "%.1f→%.1f 度", rec.startKwh, rec.endKwh)) }
         if !rec.place.isEmpty { parts.append(rec.place) }
@@ -21094,6 +21158,313 @@ struct StatusHistoryView: View {
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "MM-dd HH:mm"
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(ts)))
+    }
+}
+
+// MARK: - 2.52 时段选择弹层
+
+/// 时段选择结果：预设区间，或自定义起止日期。
+enum RangePickerResult {
+    case span(EnergyView.Span)
+    case custom(start: Date, end: Date)
+}
+
+/// 2.52：时段选择弹层 —— 把原来的「本周/本月/今年/全部/自定义」分段选择器，
+/// 换成一个按钮 + 本弹层。内含月历（点开始日期再点结束日期选区间）、
+/// 快捷项（近7天/近30天/近一年/本月）、底部「全部日期/回到本月」。
+/// iOS 14 兼容，用 LazyVGrid 自绘月历。
+struct RangePickerSheet: View {
+    let currentSpan: EnergyView.Span
+    let start: Date
+    let end: Date
+    let onCommit: (RangePickerResult) -> Void
+
+    @Environment(\.presentationMode) private var pm
+
+    /// 当前显示的月份（默认本月）
+    @State private var displayedMonth: Date = Date()
+    /// 日历选区的起止（用户点第一下 = 开始，再点 = 结束）
+    @State private var selStart: Date? = nil
+    @State private var selEnd: Date? = nil
+
+    private let cal = Calendar.current
+
+    var body: some View {
+        NavigationView {
+            VStack(spacing: 0) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        calendarHeader
+                        calendarGrid
+
+                        // 快捷选项
+                        quickRow
+
+                        // 提示
+                        Text("点开始日期，再点结束日期（跨度最长一年）")
+                            .font(.system(size: 11))
+                            .foregroundColor(UI.dim)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 20)
+                }
+
+                // 底部两个大按钮
+                bottomBar
+            }
+            .background(UI.bg.ignoresSafeArea())
+            .navigationTitle("选择时段")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationBarItems(
+                leading: Button("取消") { pm.wrappedValue.dismiss() }
+                    .font(.system(size: 14))
+                    .foregroundColor(UI.dim),
+                trailing: Button("确定") { commitCustom() }
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(UI.accent)
+            )
+        }
+        .navigationViewStyle(.stack)
+    }
+
+    // MARK: 月历头部（月份切换）
+
+    private var calendarHeader: some View {
+        HStack(spacing: 16) {
+            Button(action: { shiftMonth(-1) }) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(UI.accent)
+                    .frame(width: 36, height: 36)
+            }
+            .buttonStyle(.plain)
+
+            Spacer()
+            Text(monthTitle(displayedMonth))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundColor(UI.text)
+            Spacer()
+
+            Button(action: { shiftMonth(1) }) {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundColor(UI.accent)
+                    .frame(width: 36, height: 36)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: 月历网格
+
+    private var calendarGrid: some View {
+        let days = monthDays()
+        let columns = Array(repeating: GridItem(.flexible(), spacing: 2), count: 7)
+        return VStack(spacing: 6) {
+            // 星期表头
+            HStack(spacing: 0) {
+                ForEach(["日", "一", "二", "三", "四", "五", "六"], id: \.self) { w in
+                    Text(w)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundColor(UI.dim)
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(days, id: \.self) { d in
+                    if let date = d {
+                        dayCell(date)
+                    } else {
+                        Color.clear.frame(height: 40)
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(UI.card)
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(UI.line, lineWidth: 1))
+    }
+
+    private func dayCell(_ date: Date) -> some View {
+        let day = cal.component(.day, from: date)
+        let isSelStart = selStart.map { cal.isDate($0, inSameDayAs: date) } ?? false
+        let isSelEnd = selEnd.map { cal.isDate($0, inSameDayAs: date) } ?? false
+        let inRange = isInSelectedRange(date)
+        let isToday = cal.isDateInToday(date)
+
+        return Button(action: { tapDay(date) }) {
+            ZStack {
+                // 区间中间高亮
+                if inRange && !isSelStart && !isSelEnd {
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(UI.accent.opacity(0.14))
+                }
+                Text("\(day)")
+                    .font(.system(size: 15, weight: isSelStart || isSelEnd ? .bold : .regular))
+                    .foregroundColor(isSelStart || isSelEnd ? .white : (isToday ? UI.accent : UI.text))
+                    .frame(width: 36, height: 36)
+                    .background(
+                        isSelStart || isSelEnd ? UI.accent : Color.clear
+                    )
+                    .clipShape(Circle())
+            }
+            .frame(height: 40)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 快捷选项
+
+    private var quickRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("快捷选择")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundColor(UI.dim)
+            HStack(spacing: 8) {
+                quickButton("近 7 天") { setQuick(days: 7) }
+                quickButton("近 30 天") { setQuick(days: 30) }
+            }
+            HStack(spacing: 8) {
+                quickButton("近一年") { setQuick(days: 365) }
+                quickButton("本月") { setThisMonth() }
+            }
+        }
+    }
+
+    private func quickButton(_ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundColor(UI.accent)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 10)
+                .background(UI.card)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(UI.line, lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: 底部按钮
+
+    private var bottomBar: some View {
+        HStack(spacing: 10) {
+            Button(action: { commitAll() }) {
+                Text("全部日期")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(UI.text)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(UI.cardHi)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+
+            Button(action: { resetToThisMonth() }) {
+                Text("回到本月")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundColor(UI.text)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 14)
+                    .background(UI.cardHi)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 16)
+    }
+
+    // MARK: 交互逻辑
+
+    private func tapDay(_ date: Date) {
+        if selStart == nil || (selStart != nil && selEnd != nil) {
+            // 第一次点，或已选完重新开始
+            selStart = date
+            selEnd = nil
+        } else if let s = selStart {
+            // 第二次点：确定结束（如果早于开始，则交换）
+            if date < s {
+                selStart = date
+                selEnd = s
+            } else {
+                selEnd = date
+            }
+        }
+    }
+
+    private func setQuick(days: Int) {
+        let end = Date()
+        let start = cal.date(byAdding: .day, value: -(days - 1), to: end) ?? end
+        commit(start: start, end: end)
+    }
+
+    private func setThisMonth() {
+        let now = Date()
+        let start = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now
+        commit(start: start, end: now)
+    }
+
+    private func commitCustom() {
+        guard let s = selStart, let e = selEnd else { return }
+        commit(start: min(s, e), end: max(s, e))
+    }
+
+    private func commit(start s: Date, end e: Date) {
+        onCommit(.custom(start: s, end: e))
+        pm.wrappedValue.dismiss()
+    }
+
+    private func commitAll() {
+        onCommit(.span(.all))
+        pm.wrappedValue.dismiss()
+    }
+
+    private func resetToThisMonth() {
+        let now = Date()
+        let start = cal.date(from: cal.dateComponents([.year, .month], from: now)) ?? now
+        selStart = start
+        selEnd = now
+        displayedMonth = now
+    }
+
+    private func shiftMonth(_ by: Int) {
+        if let m = cal.date(byAdding: .month, value: by, to: displayedMonth) {
+            displayedMonth = m
+        }
+    }
+
+    // MARK: 工具
+
+    private func monthTitle(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "zh_CN")
+        f.dateFormat = "yyyy年M月"
+        return f.string(from: d)
+    }
+
+    /// 本月所有日期（含前置空位补齐到周日开头）
+    private func monthDays() -> [Date?] {
+        let comps = cal.dateComponents([.year, .month], from: displayedMonth)
+        guard let first = cal.date(from: comps) else { return [] }
+        let range = cal.range(of: .day, in: .month, for: first) ?? 1..<1
+        let firstWeekday = cal.component(.weekday, from: first) // 1=周日
+        var result: [Date?] = []
+        for _ in 1..<firstWeekday { result.append(nil) }
+        for d in range {
+            result.append(cal.date(byAdding: .day, value: d - 1, to: first))
+        }
+        return result
+    }
+
+    private func isInSelectedRange(_ date: Date) -> Bool {
+        guard let s = selStart, let e = selEnd else { return false }
+        let lo = min(s, e), hi = max(s, e)
+        return date >= lo && date <= hi
     }
 }
 
