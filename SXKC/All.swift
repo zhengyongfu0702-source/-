@@ -2307,6 +2307,12 @@ enum StoreKey {
     static let energyChargeDayCost = "energy_charge_day_cost"
     /// 2.35：充电记录（每次充电一条，JSON 数组，永久保留）
     static let chargeRecords = "charge_records"
+    /// 2.55：充电电价（元/度，字符串）。用于「每充一次电，费用 = 充入度数 × 电价」自动算。
+    /// 默认 0.70（家充/快充混合的常见区间，用户可在能耗统计页调）。
+    static let electricPrice = "electric_price"
+    /// 2.56：反推的电池额定容量（度/kWh，字符串）。车机接口不直接返回额定容量，
+    /// 用「剩余度数 ÷ SOC」反推：容量 ≈ 剩余度数 ÷ (SOC/100)。SOC 在 5%~95% 之间才可信。
+    static let llbBatteryCapacity = "llb_battery_capacity"
     /// 2.44：B 账号总里程表每日快照（yyyy-MM-dd → 当天总里程读数，JSON 数组，永久保留）。
     /// 用于「里程看 B」：历史轨迹页某天的里程 = 相邻两天快照的差值。
     static let mileageSnapshots = "mileage_snapshots"
@@ -2420,6 +2426,17 @@ final class Store {
     /// 是否用了内置 key（设置界面要靠它显示「已内置 / 已自定义」）
     var amapKeyIsBuiltin: Bool {
         return str(StoreKey.amapKey).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 2.55：充电电价（元/度）。没设置过时返回默认 0.70。
+    var electricPrice: Double {
+        let s = str(StoreKey.electricPrice).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let v = Double(s), v > 0 { return v }
+        return 0.70
+    }
+
+    func saveElectricPrice(_ v: Double) {
+        put(StoreKey.electricPrice, String(format: "%.2f", max(0.01, v)))
     }
 
     func saveSession(tid: String, btkey: String, devName: String, expire: Int64) {
@@ -2702,6 +2719,11 @@ final class Store {
         get { return num(StoreKey.llbChargeMilestone, 0) }
         set { putNum(StoreKey.llbChargeMilestone, newValue) }
     }
+    /// 2.56：反推的电池额定容量（度/kWh 字符串）。空串=还没反推出来。
+    var llbBatteryCapacity: String {
+        get { return str(StoreKey.llbBatteryCapacity) }
+        set { put(StoreKey.llbBatteryCapacity, newValue) }
+    }
 
     // MARK: - 2.33 每日能耗历史
 
@@ -2907,6 +2929,30 @@ final class Store {
         }
         saveChargeRecords(kept)
         return list.count - kept.count
+    }
+
+    /// 2.54：一键清空「全部能耗 + 充电数据」——能耗历史、充电记录、当日累计、
+    /// 里程快照、能耗采样点、充电/里程锚点全部删除，让统计从零重新累计。
+    /// 不动登录态、车辆信息、设置、保养记录、使用日记等其它数据。
+    func clearAllEnergyData() {
+        let keys: [String] = [
+            StoreKey.energyHistory,
+            StoreKey.chargeRecords,
+            StoreKey.energyChargeStartKwh,
+            StoreKey.energyChargeDay,
+            StoreKey.energyChargeDayKwh,
+            StoreKey.energyChargeDayCost,
+            StoreKey.llbEcoDay,
+            StoreKey.llbEcoKm,
+            StoreKey.llbEcoKwh,
+            StoreKey.llbEcoLastMile,
+            StoreKey.llbEcoLastKwh,
+            StoreKey.llbLastCharging,
+            StoreKey.llbChargeMilestone,
+            StoreKey.mileageSnapshots,
+            StoreKey.energySamples
+        ]
+        for k in keys { d.removeObject(forKey: k) }
     }
 
     // MARK: - 2.50 车辆保养记录（每次保养一条）
@@ -6276,6 +6322,10 @@ final class LLBStore: ObservableObject {
                     addChargedKwh(gained)
                 }
             }
+            // 2.55：费用 = 充入度数 × 当前平均电价，同步累加进当日费用，让能耗统计的「充电费用」与充电记录一致。
+            if gained > 0 {
+                addChargedCost(gained * currentAvgPrice())
+            }
             // 2.35：落盘一条充电记录（结束读数、充入度数、位置）
             finishChargeRecord(startKwh: chargeStartKwh,
                                endKwh: Double(endS) ?? 0,
@@ -6373,6 +6423,17 @@ final class LLBStore: ObservableObject {
         AutoEngine.shared.log(String(format: "· 充电记录已开 · 起始 %.2f 度", chargeStartKwh))
     }
 
+    /// 2.55：当前平均电价（元/度）= 已有充电记录的累计费用 ÷ 累计充入度数。
+    /// 结束充电 / 补录时用它自动算「本次费用」，这样电价随真实充电记录动态收敛。
+    /// 还没有任何有效充电记录时，返回初始种子 0.70（≈ 23 度 16 块的均价）。
+    private func currentAvgPrice() -> Double {
+        let records = chargeRecords.filter { $0.gainedKwh > 0 && $0.cost > 0 }
+        let totalKwh = records.reduce(0) { $0 + $1.gainedKwh }
+        let totalCost = records.reduce(0) { $0 + $1.cost }
+        guard totalKwh > 0, totalCost > 0 else { return 0.70 }
+        return totalCost / totalKwh
+    }
+
     /// 充电结束时回填「进行中」记录（结束读数 / 充入度数 / 结束时刻），并按车机坐标反查地名。
     /// 若开始那帧没落盘（冷启动时已在充电、prev==nil 没触发 startChargeRecord），则退回直接新建一条。
     private func finishChargeRecord(startKwh: Double, endKwh: Double, gained: Double,
@@ -6389,6 +6450,10 @@ final class LLBStore: ObservableObject {
             list[i].endAt = endAt
             list[i].endKwh = endKwh
             list[i].gainedKwh = gained
+            // 2.55：费用 = 充入度数 × 当前平均电价，自动算。用户若在充电过程中手动填过费用则保留不覆盖。
+            if list[i].cost <= 0, gained > 0 {
+                list[i].cost = gained * currentAvgPrice()
+            }
             if list[i].chargeType == 0 && type == 1 {
                 list[i].chargeType = 1
             }
@@ -6406,7 +6471,7 @@ final class LLBStore: ObservableObject {
                                    startKwh: startKwh,
                                    endKwh: endKwh,
                                    gainedKwh: gained,
-                                   cost: 0,
+                                   cost: gained > 0 ? gained * currentAvgPrice() : 0,
                                    lat: lat, lng: lng,
                                    place: "",
                                    chargeType: type)
@@ -6511,18 +6576,28 @@ final class LLBStore: ObservableObject {
         return n
     }
 
+    /// 2.54：一键清空全部能耗 + 充电数据，并同步内存态（energyHistory / chargeRecords）。
+    func clearAllEnergyData() {
+        Store.shared.clearAllEnergyData()
+        energyHistory = Store.shared.loadEnergyHistory()
+        chargeRecords = Store.shared.loadChargeRecords()
+        AutoEngine.shared.log("· 已清空全部能耗与充电数据")
+    }
+
     /// 2.36：手动补录一次充电（冷启动没采到读数时的兜底）。
     /// 用户填日期、充入度数、费用（可选）、位置（可选）、充电方式，落盘一条记录进充电记录列表。
     func addChargeRecord(startAt: Int64, gainedKwh: Double, cost: Double,
                          lat: Double, lng: Double, place: String, chargeType: Int = 0) {
         guard gainedKwh > 0 else { return }
+        // 2.55：没填费用时按「当前平均电价 × 度数」自动算；填了就用填的。
+        let finalCost = cost > 0 ? cost : gainedKwh * currentAvgPrice()
         let rec = ChargeRecord(id: String(startAt),
                                startAt: startAt,
                                endAt: startAt,   // 补录没有精确结束时间，用开始时间占位
                                startKwh: 0,
                                endKwh: gainedKwh, // 让 kwh 兜底能取到值
                                gainedKwh: gainedKwh,
-                               cost: max(0, cost),
+                               cost: finalCost,
                                lat: lat, lng: lng,
                                place: place,
                                chargeType: chargeType)
@@ -6533,10 +6608,9 @@ final class LLBStore: ObservableObject {
         let recordDay = Diary.ymd(Date(timeIntervalSince1970: TimeInterval(startAt)))
         if recordDay == Diary.ymd(Date()) {
             addChargedKwh(gainedKwh)
-            let costVal = max(0, cost)
-            if costVal > 0 { addChargedCost(costVal) }
+            if finalCost > 0 { addChargedCost(finalCost) }
         }
-        AutoEngine.shared.log(String(format: "· 补录充电 %.2f 度 ¥%.2f", gainedKwh, max(0, cost)))
+        AutoEngine.shared.log(String(format: "· 补录充电 %.2f 度 ¥%.2f", gainedKwh, finalCost))
     }
 
     /// 1.93：昨日行驶里程 + 总里程写进使用日记（每天一条，走 AutoEngine.log 落盘）
@@ -6581,12 +6655,18 @@ final class LLBStore: ObservableObject {
         } else if let m = Double(mile), let k = Double(kwhRaw) {
             let lm = Double(store.llbEcoLastMile.trimmingCharacters(in: .whitespacesAndNewlines))
             let lk = Double(store.llbEcoLastKwh.trimmingCharacters(in: .whitespacesAndNewlines))
-            if let lmv = lm, let lkv = lk, m >= lmv, k <= lkv {
-                let dm = m - lmv
-                let dk = lkv - k
-                if dm >= 0 && dm <= 100 && dk >= 0 && dk <= 20 {
-                    let km = (Double(store.llbEcoKm) ?? 0) + dm
-                    let used = (Double(store.llbEcoKwh) ?? 0) + dk
+            if let lmv = lm, let lkv = lk {
+                // 2.54：里程与耗电拆开分别累加。
+                // 电量下降就累加耗电（原地怠速/开空调车没动也算耗电），
+                // 里程上涨才累加里程。这样停车耗电不再被漏掉。
+                let dm = m >= lmv ? m - lmv : 0
+                let dk = k <= lkv ? lkv - k : 0
+                // 单帧读数抖动保护：里程一次跳 >100km 或电量一次掉 >20 度视为异常，忽略。
+                let safeM = dm <= 100
+                let safeK = dk <= 20
+                if safeM || safeK {
+                    let km = (Double(store.llbEcoKm) ?? 0) + (safeM ? dm : 0)
+                    let used = (Double(store.llbEcoKwh) ?? 0) + (safeK ? dk : 0)
                     store.llbEcoKm = String(format: "%.1f", km)
                     store.llbEcoKwh = String(format: "%.2f", used)
                 }
@@ -6625,6 +6705,21 @@ final class LLBStore: ObservableObject {
             s.lng = Double(st.lng.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             Store.shared.appendStatusSample(s)
         }
+        // 2.56：用剩余度数 ÷ SOC 反推电池额定容量（车机不直接返回额定容量字段）。
+        estimateCapacity(st)
+    }
+
+    /// 2.56：反推电池额定容量 = 剩余度数 ÷ (SOC/100)，落到 Store 供 UI 显示。
+    /// SOC 在 5%~95% 之间才可信：过低/过高（接近空/满）时车机 SOC 精度差，除法误差会被放大。
+    /// 反推出的容量加一个合理护栏（10~80 度），超出视为异常读数，丢弃不落盘。
+    private func estimateCapacity(_ st: LLBStatus) {
+        let store = Store.shared
+        let kwh = Double(st.remainingEnergy.trimmingCharacters(in: .whitespacesAndNewlines))
+        let soc = Double(st.soc.trimmingCharacters(in: .whitespacesAndNewlines))
+        guard let k = kwh, let s = soc, k > 0, s >= 5, s <= 95 else { return }
+        let cap = k / (s / 100.0)
+        guard cap >= 10 && cap <= 80 else { return }
+        store.llbBatteryCapacity = String(format: "%.1f", cap)
     }
 
     /// 2.53：跨天归零 —— 打开能耗页时主动调用，避免「今天」还挂着昨天的残留累计。
@@ -7789,7 +7884,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2316c"
+    static let buildTag = "b2c5f6"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -13850,6 +13945,8 @@ struct SettingsView: View {
     @State private var showDiag = false
     /// 2.50：车辆状态历史查看弹层
     @State private var showStatusHistory = false
+    /// 2.54：清空全部能耗与充电数据确认弹窗
+    @State private var showClearEnergy = false
 
     var body: some View {
         NavigationView {
@@ -14107,9 +14204,29 @@ struct SettingsView: View {
                         NavRow(icon: "waveform.path.ecg", title: "诊断")
                     }
                     .buttonStyle(PlainButtonStyle())
+                    hairline
+                    // 2.54：一键清空全部能耗与充电数据（能耗历史/充电记录/当日累计/里程快照/采样点）
+                    Button {
+                        showClearEnergy = true
+                    } label: {
+                        NavRow(icon: "trash",
+                               title: "清空能耗与充电数据",
+                               value: "从零重新统计")
+                    }
+                    .buttonStyle(PlainButtonStyle())
                 }
                 .padding(.horizontal, 14)
             }
+        }
+        .alert(isPresented: $showClearEnergy) {
+            Alert(
+                title: Text("清空全部能耗与充电数据？"),
+                message: Text("会删除能耗历史、充电记录、当日里程/耗电/充电/费用累计、里程快照与状态采样。删除后不可恢复，统计从零重新累计。登录态、车辆信息、设置、保养记录不受影响。"),
+                primaryButton: .destructive(Text("清空")) {
+                    llb.clearAllEnergyData()
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
         }
     }
 }
@@ -14837,7 +14954,7 @@ struct LLBSlotEditView: View {
 struct LLBItem {
     let label: String
     let unit: String
-    /// 0 健康度 1 剩余度数 2 插枪 3 电池温 4 电机温 5 控制器温 6 小电瓶压 7 当前压 8 当前流
+    /// 0 健康度 1 剩余度数 2 插枪 3 电池温 4 电机温 5 控制器温 6 小电瓶压 7 当前压 8 当前流 9 额定容量
     let kind: Int
 
     static let all: [LLBItem] = [
@@ -14849,7 +14966,8 @@ struct LLBItem {
         LLBItem(label: "控制器温度", unit: "℃", kind: 5),
         LLBItem(label: "小电瓶电压", unit: "V", kind: 6),
         LLBItem(label: "当前电压", unit: "V", kind: 7),
-        LLBItem(label: "当前电流", unit: "A", kind: 8)
+        LLBItem(label: "当前电流", unit: "A", kind: 8),
+        LLBItem(label: "额定容量", unit: "度", kind: 9)
     ]
 }
 
@@ -14891,6 +15009,10 @@ struct LLBStatCell: View {
         case 7: return LLBStatCell.num(st.voltage, decimals: 1)
         // 1.95：接口电流带方向符号（负=充入/回充，正=放电输出），格子里只显示大小，避免「-74.6 A」误解
         case 8: return LLBStatCell.mag(st.current, decimals: 1)
+        // 2.56：额定容量由「剩余度数 ÷ SOC」反推，存 Store，车机接口不直接返回。
+        case 9:
+            let c = Store.shared.llbBatteryCapacity.trimmingCharacters(in: .whitespacesAndNewlines)
+            return c.isEmpty ? "—" : c
         default: return "—"
         }
     }
@@ -15187,14 +15309,27 @@ struct LLBGrid9: View {
     var spacing: CGFloat = 14
     var colSpacing: CGFloat = 10
 
+    /// 2.56：把 LLBItem.all 按每行 3 格分块，额定容量（第 10 项）落在最后一行靠左。
+    private var rows: [[LLBItem]] {
+        let items = LLBItem.all
+        var out: [[LLBItem]] = []
+        var idx = 0
+        while idx < items.count {
+            let end = min(idx + 3, items.count)
+            out.append(Array(items[idx..<end]))
+            idx = end
+        }
+        return out
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
-            ForEach(0..<3, id: \.self) { r in
+            ForEach(rows.indices, id: \.self) { r in
                 GeometryReader { geo in
                     let w = (geo.size.width - colSpacing * 2) / 3
                     HStack(alignment: .top, spacing: colSpacing) {
-                        ForEach(0..<3, id: \.self) { c in
-                            LLBStatCell(item: LLBItem.all[r * 3 + c], st: st)
+                        ForEach(rows[r].indices, id: \.self) { c in
+                            LLBStatCell(item: rows[r][c], st: st)
                                 .frame(width: w, alignment: .leading)
                         }
                     }
@@ -20509,10 +20644,26 @@ struct EnergyView: View {
         guard let t = today, let p = t.per100km else { return "—" }
         return String(format: "%.1f", p)
     }
-    /// 每公里花费 = 当日费用 ÷ 当日里程
+    /// 每公里花费 = 百公里电耗 ÷ 100 × 平均电价。
+    /// 2.54：平均电价由「全部充电记录累计费用 ÷ 累计充入度数」自动算出（真实电价），
+    /// 不再用「当日费用 ÷ 里程」（那个公式语义错误，且当日费用是脏数据）。
     private var todayPerKm: String {
-        guard let t = today, t.km > 0, t.chargedCost > 0 else { return "—" }
-        return String(format: "%.2f", t.chargedCost / t.km)
+        guard let t = today, let per = t.per100km, let price = averagePricePerKwh else { return "—" }
+        return String(format: "%.3f", per / 100 * price)
+    }
+
+    /// 2.55：电价动态联动 —— 累计充电费用 ÷ 累计充入度数（真实电价）。
+    /// 每充一次电（充电记录里 cost/gainedKwh 自动算），这个电价就跟着更新。
+    /// 还没有充电记录（或费用全为 0）时，用初始种子 0.70 元/度
+    /// （≈ 你这辆车 23 度电 16 块的均价），保证一开始就有合理值。
+    private var averagePricePerKwh: Double? {
+        let records = llb.chargeRecords.filter { $0.gainedKwh > 0 }
+        let totalKwh = records.reduce(0) { $0 + $1.gainedKwh }
+        let totalCost = records.reduce(0) { $0 + $1.cost }
+        if totalKwh > 0 && totalCost > 0 {
+            return totalCost / totalKwh
+        }
+        return 0.70  // 初始种子：23 度 ≈ 16 块
     }
 
     private func energyCell(title: String, value: String, unit: String, color: Color) -> some View {
