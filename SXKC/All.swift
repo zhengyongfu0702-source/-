@@ -2005,6 +2005,18 @@ enum Diary {
             return nil
         }
     }
+
+    /// 2.53：写 CSV 临时文件（能耗导出用），后缀 .csv 便于表格软件识别；返回 nil 表示失败。
+    static func writeTempCSV(_ text: String) -> URL? {
+        let dir = FileManager.default.temporaryDirectory
+        let url = dir.appendingPathComponent("五菱控车_能耗导出_\(fileStamp()).csv")
+        do {
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return url
+        } catch {
+            return nil
+        }
+    }
 }
 
 
@@ -2722,6 +2734,16 @@ final class Store {
         saveEnergyHistory(list)
     }
 
+    /// 2.53：清空能耗历史里「非今天」的所有天，只留今天（今天的由 archiveTodayEnergy 继续维护）。
+    /// 返回删除的天数。
+    func clearEnergyHistoryExceptToday() -> Int {
+        let today = Diary.ymd(Date())
+        let list = loadEnergyHistory()
+        let kept = list.filter { $0.day == today }
+        saveEnergyHistory(kept)
+        return list.count - kept.count
+    }
+
     // MARK: - 2.44 B 账号总里程每日快照
 
     /// 读总里程快照（按日期升序）。失败 / 空返回 []。
@@ -2865,6 +2887,26 @@ final class Store {
         list.removeAll { $0.id == rec.id }
         list.append(rec)
         saveChargeRecords(list)
+    }
+
+    /// 2.53：清空「非今天」开始的充电记录，只留今天。返回删除条数。
+    func clearChargeRecordsExceptToday() -> Int {
+        let today = Diary.ymd(Date())
+        let list = loadChargeRecords()
+        // 2.54：跨天充电（昨天插枪、今天拔枪）其 startAt 在昨天、endAt 在今天，
+        // 用「开始或结束任一时刻落在今天」判定保留，避免跨天充电被误删。
+        let kept = list.filter {
+            let s = Diary.ymd(Date(timeIntervalSince1970: TimeInterval($0.startAt)))
+            if s == today { return true }
+            // 进行中记录（endAt==0）只按开始日判；已结束的再看结束日。
+            if $0.endAt > 0 {
+                let e = Diary.ymd(Date(timeIntervalSince1970: TimeInterval($0.endAt)))
+                return e == today
+            }
+            return false
+        }
+        saveChargeRecords(kept)
+        return list.count - kept.count
     }
 
     // MARK: - 2.50 车辆保养记录（每次保养一条）
@@ -3038,10 +3080,14 @@ struct EnergyDay: Codable, Identifiable, Equatable {
 
     var id: String { return day }
 
-    /// 百公里电耗（度 / 100km）。里程不足 1 km 或耗电为 0 时返回 nil。
+    /// 百公里电耗（度 / 100km）。分级判定：
+    /// 1. 里程 < 1 km 或耗电为 0 → nil（样本太小，读数抖动会被放大几十倍，无统计意义）。
+    /// 2. 正常区间 0 ~ 60 度 → 返回真实值（正常纯电车约 8~25 度）。
+    /// 3. > 60 度 → nil（里程与耗电错位/极端短途，视为异常，界面显示「—」）。
     var per100km: Double? {
-        guard km >= 0.1 && usedKwh > 0 else { return nil }
-        return usedKwh / km * 100
+        guard km >= 1.0 && usedKwh > 0 else { return nil }
+        let v = usedKwh / km * 100
+        return v <= 60.0 ? v : nil
     }
 }
 
@@ -6420,13 +6466,21 @@ final class LLBStore: ObservableObject {
     }
 
     /// 2.35：给某条充电记录填 / 改费用（按次）。
+    /// 2.54：改费用时按「旧值→新值」的差值同步调整当日充电费用累计，避免两边对不上。
     func setChargeCost(recordId: String, cost: Double) {
         var list = Store.shared.loadChargeRecords()
         if let i = list.firstIndex(where: { $0.id == recordId }) {
-            list[i].cost = max(0, cost)
+            let oldCost = list[i].cost
+            let newCost = max(0, cost)
+            list[i].cost = newCost
             Store.shared.saveChargeRecords(list)
             chargeRecords = list
-            AutoEngine.shared.log(String(format: "· 充电记录费用 ¥%.2f", max(0, cost)))
+            // 仅当这条记录属于「今天」时，才把差额反映进当日费用累计。
+            let recordDay = Diary.ymd(Date(timeIntervalSince1970: TimeInterval(list[i].startAt)))
+            if recordDay == Diary.ymd(Date()) {
+                addChargedCost(newCost - oldCost)
+            }
+            AutoEngine.shared.log(String(format: "· 充电记录费用 ¥%.2f", newCost))
         }
     }
 
@@ -6437,6 +6491,24 @@ final class LLBStore: ObservableObject {
         Store.shared.saveChargeRecords(list)
         chargeRecords = list
         AutoEngine.shared.log("· 充电记录已删除 · id \(recordId)")
+    }
+
+    /// 2.53：清空「非今天」的充电记录，只留今天。返回删除条数。
+    @discardableResult
+    func clearChargeRecordsExceptToday() -> Int {
+        let n = Store.shared.clearChargeRecordsExceptToday()
+        chargeRecords = Store.shared.loadChargeRecords()
+        AutoEngine.shared.log("· 充电记录已清空 \(n) 条历史")
+        return n
+    }
+
+    /// 2.53：清空「非今天」的能耗历史，只留今天。返回删除天数。
+    @discardableResult
+    func clearEnergyHistoryExceptToday() -> Int {
+        let n = Store.shared.clearEnergyHistoryExceptToday()
+        energyHistory = Store.shared.loadEnergyHistory()
+        AutoEngine.shared.log("· 能耗历史已清空 \(n) 天")
+        return n
     }
 
     /// 2.36：手动补录一次充电（冷启动没采到读数时的兜底）。
@@ -6456,6 +6528,14 @@ final class LLBStore: ObservableObject {
                                chargeType: chargeType)
         Store.shared.upsertChargeRecord(rec)
         chargeRecords = Store.shared.loadChargeRecords()
+        // 2.54：补录「今天」的充电时，度数/费用同步累加进当日累计，让能耗统计与充电记录对得上。
+        // 补历史某天则不动当日累计（历史已归档，避免重复计入）。
+        let recordDay = Diary.ymd(Date(timeIntervalSince1970: TimeInterval(startAt)))
+        if recordDay == Diary.ymd(Date()) {
+            addChargedKwh(gainedKwh)
+            let costVal = max(0, cost)
+            if costVal > 0 { addChargedCost(costVal) }
+        }
         AutoEngine.shared.log(String(format: "· 补录充电 %.2f 度 ¥%.2f", gainedKwh, max(0, cost)))
     }
 
@@ -6545,6 +6625,66 @@ final class LLBStore: ObservableObject {
             s.lng = Double(st.lng.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             Store.shared.appendStatusSample(s)
         }
+    }
+
+    /// 2.53：跨天归零 —— 打开能耗页时主动调用，避免「今天」还挂着昨天的残留累计。
+    /// 只要「上次统计日期」不是今天，就把今日累计字段归零，从当天重新累计。
+    /// 纯本地幂等操作，刷新车况（handleEnergy / handleCharging）里也会各自做一次，
+    /// 这里多调一次只是让「打开能耗页」这个动作本身也触发归零。
+    func rolloverIfNeeded() {
+        let store = Store.shared
+        let day = Diary.ymd(Date())
+        var changed = false
+        if store.llbEcoDay != day {
+            store.llbEcoDay = day
+            store.llbEcoKm = "0"
+            store.llbEcoKwh = "0"
+            changed = true
+        }
+        if store.energyChargeDay != day {
+            store.energyChargeDay = day
+            store.energyChargeDayKwh = "0"
+            store.energyChargeDayCost = "0"
+            changed = true
+        }
+        if changed {
+            // 归零后立即归档一条「今天」的空记录，覆盖昨天误归档的残留值，
+            // 让能耗页「今日」立刻显示 — 而不是昨天的数字。
+            archiveTodayEnergy()
+        }
+    }
+
+    /// 2.53：导出能耗历史 + 充电记录为 CSV 文本，供用户分享 / 导入表格 / 交给 AI 分析。
+    /// 返回 nil 表示没数据可导出。
+    func exportEnergyCSV() -> String? {
+        let store = Store.shared
+        let energy = store.loadEnergyHistory()
+        let records = store.loadChargeRecords()
+        guard !energy.isEmpty || !records.isEmpty else { return nil }
+        var out: [String] = []
+        out.append("五菱控车 能耗与充电数据导出")
+        out.append("导出时间," + Diary.fileStamp())
+        out.append("")
+        // 一、每日能耗汇总
+        out.append("【每日能耗汇总】")
+        out.append("日期,行驶里程(km),耗电(度),充电度数(度),充电费用(元),百公里电耗(度)")
+        for e in energy {
+            let per = e.per100km.map { String(format: "%.2f", $0) } ?? ""
+            out.append(String(format: "%@,%.1f,%.2f,%.2f,%.2f,%@",
+                              e.day, e.km, e.usedKwh, e.chargedKwh, e.chargedCost, per))
+        }
+        out.append("")
+        // 二、充电记录逐条
+        out.append("【充电记录逐条】")
+        out.append("开始时间,结束时间,开始电量(度),结束电量(度),充入度数(度),费用(元),位置,方式")
+        for r in records {
+            let start = Diary.stamp(r.startAt)
+            let end = r.endAt > 0 ? Diary.stamp(r.endAt) : "充电中"
+            let type = r.chargeType == 1 ? "快充" : "慢充"
+            out.append(String(format: "%@,%@,%.2f,%.2f,%.2f,%.2f,%@,%@",
+                              start, end, r.startKwh, r.endKwh, r.gainedKwh, r.cost, r.place, type))
+        }
+        return out.joined(separator: "\n")
     }
 
     /// 2.33/2.34：把「今天」的能耗结果写进历史（按日期去重，永久保留）。
@@ -7649,7 +7789,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2316b"
+    static let buildTag = "b2316c"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -20157,6 +20297,12 @@ struct EnergyView: View {
     /// 2.48：自定义时段的起止时间（默认「本周」跨度，方便用户在此基础上微调）
     @State private var customStart = Calendar.current.date(byAdding: .day, value: -6, to: Date()) ?? Date()
     @State private var customEnd = Date()
+    /// 2.53：清空能耗历史（只留今天）确认弹窗
+    @State private var showClearEnergy = false
+    /// 2.53：导出分享（写好的 CSV 临时文件 URL，非 nil 就弹分享面板）
+    @State private var exportURL: URL? = nil
+    /// 2.53：无数据可导出的提示
+    @State private var showNoExport = false
 
     enum Span: String, CaseIterable, Identifiable {
         case week = "本周"
@@ -20193,9 +20339,25 @@ struct EnergyView: View {
             .navigationTitle("能耗统计")
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarItems(trailing:
-                Button("关闭") { pm.wrappedValue.dismiss() }
-                    .font(.system(size: 14))
-                    .foregroundColor(UI.accent)
+                HStack(spacing: 16) {
+                    // 2.53：导出能耗 + 充电数据（CSV）
+                    Button(action: doExport) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(UI.accent)
+                    }
+                    // 2.53：清空能耗历史（只留今天）
+                    if history.count > 1 {
+                        Button(action: { showClearEnergy = true }) {
+                            Text("清空历史")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(UI.bad)
+                        }
+                    }
+                    Button("关闭") { pm.wrappedValue.dismiss() }
+                        .font(.system(size: 14))
+                        .foregroundColor(UI.accent)
+                }
             )
         }
         .navigationViewStyle(.stack)
@@ -20219,6 +20381,41 @@ struct EnergyView: View {
         .sheet(isPresented: $showChargeRecords) {
             ChargeRecordsSheet(llb: llb)
         }
+        .alert(isPresented: $showClearEnergy) {
+            Alert(
+                title: Text("清空能耗历史？"),
+                message: Text("会删除今天之前的所有能耗记录（里程/耗电/充电度数/费用），只保留今天。删除后不可恢复。"),
+                primaryButton: .destructive(Text("清空")) {
+                    llb.clearEnergyHistoryExceptToday()
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
+        }
+        .sheet(item: $exportURL) { url in
+            DiaryShareSheet(url: url)
+        }
+        .alert(isPresented: $showNoExport) {
+            Alert(title: Text("没有可导出的数据"),
+                  message: Text("目前还没有能耗记录或充电记录，先用车/充电后再导出。"),
+                  dismissButton: .default(Text("好")))
+        }
+        .onAppear {
+            // 2.53：打开能耗页先做跨天归零，避免「今天」显示昨天的残留累计
+            llb.rolloverIfNeeded()
+        }
+    }
+
+    /// 2.53：导出能耗 + 充电数据（CSV），写临时文件后弹系统分享面板
+    private func doExport() {
+        guard let csv = llb.exportEnergyCSV() else {
+            showNoExport = true
+            return
+        }
+        guard let url = Diary.writeTempCSV(csv) else {
+            showNoExport = true
+            return
+        }
+        exportURL = url
     }
 
     @Environment(\.presentationMode) private var pm
@@ -20512,6 +20709,8 @@ struct ChargeRecordsSheet: View {
     @ObservedObject var llb: LLBStore
     @State private var selectedRecord: ChargeRecord?
     @State private var showManualRecord = false
+    /// 2.53：清空历史（只留今天）确认弹窗
+    @State private var showClearConfirm = false
 
     var body: some View {
         NavigationView {
@@ -20562,14 +20761,24 @@ struct ChargeRecordsSheet: View {
                 leading: Button("关闭") { pm.wrappedValue.dismiss() }
                     .font(.system(size: 14))
                     .foregroundColor(UI.dim),
-                trailing: Button(action: { showManualRecord = true }) {
-                    HStack(spacing: 3) {
-                        Image(systemName: "plus.circle.fill")
-                            .font(.system(size: 14))
-                        Text("补录")
-                            .font(.system(size: 14, weight: .medium))
+                trailing: HStack(spacing: 16) {
+                    // 2.53：清空历史（只留今天）
+                    if !llb.chargeRecords.isEmpty {
+                        Button(action: { showClearConfirm = true }) {
+                            Text("清空")
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundColor(UI.bad)
+                        }
                     }
-                    .foregroundColor(UI.accent)
+                    Button(action: { showManualRecord = true }) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "plus.circle.fill")
+                                .font(.system(size: 14))
+                            Text("补录")
+                                .font(.system(size: 14, weight: .medium))
+                        }
+                        .foregroundColor(UI.accent)
+                    }
                 }
             )
         }
@@ -20579,6 +20788,16 @@ struct ChargeRecordsSheet: View {
         }
         .sheet(isPresented: $showManualRecord) {
             ManualRecordSheet(llb: llb)
+        }
+        .alert(isPresented: $showClearConfirm) {
+            Alert(
+                title: Text("清空充电记录？"),
+                message: Text("会删除今天之前的所有充电记录，只保留今天。删除后不可恢复。"),
+                primaryButton: .destructive(Text("清空")) {
+                    llb.clearChargeRecordsExceptToday()
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
         }
     }
 
