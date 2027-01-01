@@ -45,8 +45,8 @@ targets:
       properties:
         CFBundleDisplayName: 五菱控车
         CFBundleName: SXKC
-        CFBundleShortVersionString: "2.53"
-        CFBundleVersion: "153"
+        CFBundleShortVersionString: "2.54"
+        CFBundleVersion: "154"
         CFBundleDevelopmentRegion: zh_CN
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
@@ -73,8 +73,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: cn.sxkc.lite
         PRODUCT_NAME: SXKC
         TARGETED_DEVICE_FAMILY: "1"
-        MARKETING_VERSION: "2.53"
-        CURRENT_PROJECT_VERSION: "153"
+        MARKETING_VERSION: "2.54"
+        CURRENT_PROJECT_VERSION: "154"
         GENERATE_INFOPLIST_FILE: NO
         SWIFT_OPTIMIZATION_LEVEL: "-O"
         ASSETCATALOG_COMPILER_APPICON_NAME: "AppIcon"
