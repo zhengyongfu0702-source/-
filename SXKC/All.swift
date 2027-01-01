@@ -1806,6 +1806,15 @@ enum Diary {
         return f.string(from: Date(timeIntervalSince1970: TimeInterval(sec)))
     }
 
+    /// Unix 秒 → "12-26 14:20:35"（含秒，供采样点导出保留秒级精度；0/负给「—」）
+    static func stampSec(_ sec: Int64) -> String {
+        guard sec > 0 else { return "—" }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MM-dd HH:mm:ss"
+        return f.string(from: Date(timeIntervalSince1970: TimeInterval(sec)))
+    }
+
     /// 最近 N 天（含今天）的 "yyyy-MM-dd" 集合；N = 0 表示不限制
     static func recentDaySet(_ n: Int, now: Date = Date()) -> Set<String> {
         guard n > 0 else { return [] }
@@ -6749,17 +6758,21 @@ final class LLBStore: ObservableObject {
         }
     }
 
-    /// 2.53：导出能耗历史 + 充电记录为 CSV 文本，供用户分享 / 导入表格 / 交给 AI 分析。
-    /// 返回 nil 表示没数据可导出。
+    /// 2.56：导出「能耗相关全部内容」为 CSV 文本，供用户分享 / 导入表格 / 交给 AI 分析。
+    /// 分四段：每日能耗汇总、充电记录逐条、车辆状态快照（小时级采样）、总里程快照。
+    /// 返回 nil 表示四段都没有数据。
     func exportEnergyCSV() -> String? {
         let store = Store.shared
         let energy = store.loadEnergyHistory()
         let records = store.loadChargeRecords()
-        guard !energy.isEmpty || !records.isEmpty else { return nil }
+        let samples = store.loadEnergySamples()
+        let snaps = store.loadMileageSnapshots()
+        guard !energy.isEmpty || !records.isEmpty || !samples.isEmpty || !snaps.isEmpty else { return nil }
         var out: [String] = []
-        out.append("五菱控车 能耗与充电数据导出")
+        out.append("五菱控车 能耗与充电数据全量导出")
         out.append("导出时间," + Diary.fileStamp())
         out.append("")
+
         // 一、每日能耗汇总
         out.append("【每日能耗汇总】")
         out.append("日期,行驶里程(km),耗电(度),充电度数(度),充电费用(元),百公里电耗(度)")
@@ -6769,16 +6782,40 @@ final class LLBStore: ObservableObject {
                               e.day, e.km, e.usedKwh, e.chargedKwh, e.chargedCost, per))
         }
         out.append("")
+
         // 二、充电记录逐条
         out.append("【充电记录逐条】")
-        out.append("开始时间,结束时间,开始电量(度),结束电量(度),充入度数(度),费用(元),位置,方式")
+        out.append("开始时间,结束时间,开始电量(度),结束电量(度),充入度数(度),费用(元),纬度,经度,位置,方式")
         for r in records {
             let start = Diary.stamp(r.startAt)
             let end = r.endAt > 0 ? Diary.stamp(r.endAt) : "充电中"
             let type = r.chargeType == 1 ? "快充" : "慢充"
-            out.append(String(format: "%@,%@,%.2f,%.2f,%.2f,%.2f,%@,%@",
-                              start, end, r.startKwh, r.endKwh, r.gainedKwh, r.cost, r.place, type))
+            out.append(String(format: "%@,%@,%.2f,%.2f,%.2f,%.2f,%.6f,%.6f,%@,%@",
+                              start, end, r.startKwh, r.endKwh, r.gainedKwh, r.cost, r.lat, r.lng, r.place, type))
         }
+        out.append("")
+
+        // 三、车辆状态快照（小时级采样，10 分钟节流一条）
+        out.append("【车辆状态快照】")
+        out.append("时间,剩余电量(度),总里程(km),电压(V),电流(A),SOC(%),续航(km),电池温(℃),电机温(℃),充电中,上电,锁车,纬度,经度")
+        for s in samples {
+            let chg = s.charging ? "1" : "0"
+            let pwd = s.powered ? "1" : "0"
+            let lock: String
+            if let l = s.locked { lock = l ? "1" : "0" } else { lock = "" }
+            out.append(String(format: "%@,%.2f,%.1f,%.1f,%.1f,%.0f,%.0f,%.0f,%.0f,%@,%@,%@,%.6f,%.6f",
+                              Diary.stampSec(s.ts), s.kwh, s.odo, s.voltage, s.current, s.soc,
+                              s.range, s.batteryTemp, s.motorTemp, chg, pwd, lock, s.lat, s.lng))
+        }
+        out.append("")
+
+        // 四、总里程快照（B 账号每日最后读数）
+        out.append("【总里程快照】")
+        out.append("日期,总里程(km)")
+        for m in snaps {
+            out.append(String(format: "%@,%.1f", m.day, m.odo))
+        }
+
         return out.joined(separator: "\n")
     }
 
@@ -7884,7 +7921,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2c5f6"
+    static let buildTag = "b2d7e8"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -20535,7 +20572,7 @@ struct EnergyView: View {
         }
         .alert(isPresented: $showNoExport) {
             Alert(title: Text("没有可导出的数据"),
-                  message: Text("目前还没有能耗记录或充电记录，先用车/充电后再导出。"),
+                  message: Text("目前还没有能耗记录、充电记录或车辆状态快照，先用车/充电后再导出。"),
                   dismissButton: .default(Text("好")))
         }
         .onAppear {
