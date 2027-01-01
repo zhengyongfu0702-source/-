@@ -20301,6 +20301,8 @@ struct EnergyView: View {
     @State private var showClearEnergy = false
     /// 2.53：导出分享（写好的 CSV 临时文件 URL，非 nil 就弹分享面板）
     @State private var exportURL: URL? = nil
+    /// 2.53：是否弹出分享面板（URL 不遵守 Identifiable，改用布尔驱动 sheet）
+    @State private var showExport = false
     /// 2.53：无数据可导出的提示
     @State private var showNoExport = false
 
@@ -20391,8 +20393,10 @@ struct EnergyView: View {
                 secondaryButton: .cancel(Text("取消"))
             )
         }
-        .sheet(item: $exportURL) { url in
-            DiaryShareSheet(url: url)
+        .sheet(isPresented: $showExport) {
+            if let url = exportURL {
+                DiaryShareSheet(url: url)
+            }
         }
         .alert(isPresented: $showNoExport) {
             Alert(title: Text("没有可导出的数据"),
@@ -20416,6 +20420,7 @@ struct EnergyView: View {
             return
         }
         exportURL = url
+        showExport = true
     }
 
     @Environment(\.presentationMode) private var pm
