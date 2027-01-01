@@ -2296,6 +2296,15 @@ enum StoreKey {
     static let llbEcoDay = "llb_eco_day"
     static let llbEcoKm = "llb_eco_km"
     static let llbEcoKwh = "llb_eco_kwh"
+    /// 2.58：今日「行驶耗电」（车在动时的电量降幅，度）—— 百公里电耗只用它算
+    static let llbEcoDriveKwh = "llb_eco_drive_kwh"
+    /// 2.58：今日「怠速耗电」（车没动但上电/在原地时的电量降幅，度）—— 单独统计
+    static let llbEcoIdleKwh = "llb_eco_idle_kwh"
+    /// 2.58：上次能耗统计的采样时刻（秒级时间戳字符串），给「怠速瞬时功耗积分」算间隔用
+    static let llbEcoLastTs = "llb_eco_last_ts"
+    /// 2.60：今日起点总里程读数（公里）—— 今天第一帧读到的总里程，
+    /// 今日行驶里程统一 = 今日最新总里程 − 它（纯总里程差口径）。
+    static let llbEcoStartMile = "llb_eco_start_mile"
     static let llbEcoLastMile = "llb_eco_last_mile"
     static let llbEcoLastKwh = "llb_eco_last_kwh"
     /// 上次看到的充电状态："1" 充电中 / "0" 未充电 / "" 还没见过（用来判开始/结束）
@@ -2317,11 +2326,8 @@ enum StoreKey {
     /// 2.35：充电记录（每次充电一条，JSON 数组，永久保留）
     static let chargeRecords = "charge_records"
     /// 2.55：充电电价（元/度，字符串）。用于「每充一次电，费用 = 充入度数 × 电价」自动算。
-    /// 默认 0.70（家充/快充混合的常见区间，用户可在能耗统计页调）。
+    /// 2.61：默认种子改为 0.65 —— 按实车数据：20.7 度 ≈ 13.455 元（13.455 ÷ 20.7 = 0.65）。
     static let electricPrice = "electric_price"
-    /// 2.56：反推的电池额定容量（度/kWh，字符串）。车机接口不直接返回额定容量，
-    /// 用「剩余度数 ÷ SOC」反推：容量 ≈ 剩余度数 ÷ (SOC/100)。SOC 在 5%~95% 之间才可信。
-    static let llbBatteryCapacity = "llb_battery_capacity"
     /// 2.44：B 账号总里程表每日快照（yyyy-MM-dd → 当天总里程读数，JSON 数组，永久保留）。
     /// 用于「里程看 B」：历史轨迹页某天的里程 = 相邻两天快照的差值。
     static let mileageSnapshots = "mileage_snapshots"
@@ -2437,11 +2443,11 @@ final class Store {
         return str(StoreKey.amapKey).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// 2.55：充电电价（元/度）。没设置过时返回默认 0.70。
+    /// 2.55：充电电价（元/度）。没设置过时返回默认 0.65（2.61 按实车 13.455 元 / 20.7 度）。
     var electricPrice: Double {
         let s = str(StoreKey.electricPrice).trimmingCharacters(in: .whitespacesAndNewlines)
         if let v = Double(s), v > 0 { return v }
-        return 0.70
+        return 0.65
     }
 
     func saveElectricPrice(_ v: Double) {
@@ -2710,6 +2716,26 @@ final class Store {
         get { return str(StoreKey.llbEcoKwh) }
         set { put(StoreKey.llbEcoKwh, newValue) }
     }
+    /// 2.58：今日行驶耗电（度，字符串）—— 车在动时消耗，用于百公里电耗
+    var llbEcoDriveKwh: String {
+        get { return str(StoreKey.llbEcoDriveKwh) }
+        set { put(StoreKey.llbEcoDriveKwh, newValue) }
+    }
+    /// 2.58：今日怠速耗电（度，字符串）—— 车没动但上电时的消耗，单独统计
+    var llbEcoIdleKwh: String {
+        get { return str(StoreKey.llbEcoIdleKwh) }
+        set { put(StoreKey.llbEcoIdleKwh, newValue) }
+    }
+    /// 2.58：上次能耗采样时刻（秒级时间戳字符串）
+    var llbEcoLastTs: String {
+        get { return str(StoreKey.llbEcoLastTs) }
+        set { put(StoreKey.llbEcoLastTs, newValue) }
+    }
+    /// 2.60：今日起点总里程（今天第一帧读到的总里程读数，公里字符串）
+    var llbEcoStartMile: String {
+        get { return str(StoreKey.llbEcoStartMile) }
+        set { put(StoreKey.llbEcoStartMile, newValue) }
+    }
     var llbEcoLastMile: String {
         get { return str(StoreKey.llbEcoLastMile) }
         set { put(StoreKey.llbEcoLastMile, newValue) }
@@ -2727,11 +2753,6 @@ final class Store {
     var llbChargeMilestone: Int {
         get { return num(StoreKey.llbChargeMilestone, 0) }
         set { putNum(StoreKey.llbChargeMilestone, newValue) }
-    }
-    /// 2.56：反推的电池额定容量（度/kWh 字符串）。空串=还没反推出来。
-    var llbBatteryCapacity: String {
-        get { return str(StoreKey.llbBatteryCapacity) }
-        set { put(StoreKey.llbBatteryCapacity, newValue) }
     }
 
     // MARK: - 2.33 每日能耗历史
@@ -2859,6 +2880,15 @@ final class Store {
         let cal = Calendar.current
         let today = Diary.ymd(now)
         let yesterday = Diary.ymd(cal.date(byAdding: .day, value: -1, to: now) ?? now)
+        // 2.60：统一走总里程差 —— 今日最新总里程 − 今天第一帧读到的起点里程（llbEcoStartMile）。
+        // 每天第一次打开 App 时读到的总里程就是今天的起点；之后只要拿到新读数，差值自然累计。
+        if llbEcoDay == today,
+           let base = Double(llbEcoStartMile.trimmingCharacters(in: .whitespacesAndNewlines)), base > 0,
+           let cur = mileageOdo(onDay: today) {
+            let diff = cur - base
+            if diff >= 0 { return diff }
+        }
+        // 兜底（2.60 升级当天还没拿到起点 / 今天还没刷新）：昨日快照差，再不行用逐帧增量
         if let cur = mileageOdo(onDay: today),
            let prev = mileageOdo(onDay: yesterday) {
             let diff = cur - prev
@@ -2954,8 +2984,12 @@ final class Store {
             StoreKey.llbEcoDay,
             StoreKey.llbEcoKm,
             StoreKey.llbEcoKwh,
+            StoreKey.llbEcoDriveKwh,
+            StoreKey.llbEcoIdleKwh,
+            StoreKey.llbEcoStartMile,
             StoreKey.llbEcoLastMile,
             StoreKey.llbEcoLastKwh,
+            StoreKey.llbEcoLastTs,
             StoreKey.llbLastCharging,
             StoreKey.llbChargeMilestone,
             StoreKey.mileageSnapshots,
@@ -3126,22 +3160,64 @@ struct EnergyDay: Codable, Identifiable, Equatable {
     var day: String
     /// 当日行驶里程（公里，小数）
     var km: Double
-    /// 当日耗电（度 / kWh，小数）
+    /// 当日总耗电（度 / kWh，小数）= driveKwh + idleKwh
     var usedKwh: Double
     /// 当日充入度数（度 / kWh，小数）
     var chargedKwh: Double
     /// 2.34：当日充电费用（元，手动填写累加，小数）
     var chargedCost: Double
+    /// 2.58：当日行驶耗电（度）—— 车在动（里程上涨）时的电量降幅，百公里电耗只用它算
+    var driveKwh: Double = 0
+    /// 2.58：当日怠速耗电（度）—— 车没动（里程没涨）但耗掉的电（瞬时功耗积分 + 电量降幅兜底）
+    var idleKwh: Double = 0
 
     var id: String { return day }
 
+    /// 2.58 自定义解码：老版本数据没有 driveKwh / idleKwh 两个字段，缺省补 0。
+    /// 编码仍走编译器合成的 encode(to:)（按下面的 CodingKeys）。
+    enum CodingKeys: String, CodingKey {
+        case day, km, usedKwh, chargedKwh, chargedCost, driveKwh, idleKwh
+    }
+
+    init(day: String, km: Double, usedKwh: Double, chargedKwh: Double, chargedCost: Double,
+         driveKwh: Double = 0, idleKwh: Double = 0) {
+        self.day = day
+        self.km = km
+        self.usedKwh = usedKwh
+        self.chargedKwh = chargedKwh
+        self.chargedCost = chargedCost
+        self.driveKwh = driveKwh
+        self.idleKwh = idleKwh
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        day = try c.decode(String.self, forKey: .day)
+        km = try c.decodeIfPresent(Double.self, forKey: .km) ?? 0
+        usedKwh = try c.decodeIfPresent(Double.self, forKey: .usedKwh) ?? 0
+        chargedKwh = try c.decodeIfPresent(Double.self, forKey: .chargedKwh) ?? 0
+        chargedCost = try c.decodeIfPresent(Double.self, forKey: .chargedCost) ?? 0
+        driveKwh = try c.decodeIfPresent(Double.self, forKey: .driveKwh) ?? 0
+        idleKwh = try c.decodeIfPresent(Double.self, forKey: .idleKwh) ?? 0
+    }
+
+    /// 2.58：算百公里电耗用的「行驶耗电」。
+    /// 有拆分数据（任一项 > 0）就严格用 driveKwh；老数据两项都是 0，退回 usedKwh，
+    /// 保证历史日期的百公里电耗和升级前一致。
+    var driveUsedKwh: Double {
+        if driveKwh > 0 || idleKwh > 0 { return driveKwh }
+        return usedKwh
+    }
+
     /// 百公里电耗（度 / 100km）。分级判定：
-    /// 1. 里程 < 1 km 或耗电为 0 → nil（样本太小，读数抖动会被放大几十倍，无统计意义）。
+    /// 1. 里程 < 1 km 或行驶耗电为 0 → nil（样本太小，读数抖动会被放大几十倍，无统计意义）。
     /// 2. 正常区间 0 ~ 60 度 → 返回真实值（正常纯电车约 8~25 度）。
     /// 3. > 60 度 → nil（里程与耗电错位/极端短途，视为异常，界面显示「—」）。
+    /// 2.58：分子只用行驶耗电，怠速耗电不再被摊进百公里电耗。
     var per100km: Double? {
-        guard km >= 1.0 && usedKwh > 0 else { return nil }
-        let v = usedKwh / km * 100
+        let d = driveUsedKwh
+        guard km >= 1.0 && d > 0 else { return nil }
+        let v = d / km * 100
         return v <= 60.0 ? v : nil
     }
 }
@@ -6033,8 +6109,12 @@ final class LLBStore: ObservableObject {
         Store.shared.llbEcoDay = ""
         Store.shared.llbEcoKm = ""
         Store.shared.llbEcoKwh = ""
+        Store.shared.llbEcoDriveKwh = ""
+        Store.shared.llbEcoIdleKwh = ""
+        Store.shared.llbEcoStartMile = ""
         Store.shared.llbEcoLastMile = ""
         Store.shared.llbEcoLastKwh = ""
+        Store.shared.llbEcoLastTs = ""
         Store.shared.llbLastCharging = ""
         Store.shared.llbChargeMilestone = 0
         // 2.11：换账号时清掉旧账号的车辆信息缓存
@@ -6434,12 +6514,12 @@ final class LLBStore: ObservableObject {
 
     /// 2.55：当前平均电价（元/度）= 已有充电记录的累计费用 ÷ 累计充入度数。
     /// 结束充电 / 补录时用它自动算「本次费用」，这样电价随真实充电记录动态收敛。
-    /// 还没有任何有效充电记录时，返回初始种子 0.70（≈ 23 度 16 块的均价）。
+    /// 2.61：还没有任何有效充电记录时，返回初始种子 0.65（实车 20.7 度 ≈ 13.455 元）。
     private func currentAvgPrice() -> Double {
         let records = chargeRecords.filter { $0.gainedKwh > 0 && $0.cost > 0 }
         let totalKwh = records.reduce(0) { $0 + $1.gainedKwh }
         let totalCost = records.reduce(0) { $0 + $1.cost }
-        guard totalKwh > 0, totalCost > 0 else { return 0.70 }
+        guard totalKwh > 0, totalCost > 0 else { return 0.65 }
         return totalCost / totalKwh
     }
 
@@ -6646,47 +6726,111 @@ final class LLBStore: ObservableObject {
     /// 1.93：今日能耗统计 —— 用「总里程增量」对「剩余电量度数（kWh）降幅」算，
     /// 剩余度数每 0.1 度一档、总里程整数公里，短途需要累计到 1 km 才显示百公里电耗。
     /// 2.33：每日结果归档进 `energyHistory`（永久保留），充电度数另由 handleCharging 估算累加。
+    /// 2.58：耗电按「车有没有动」拆成两本账 ——
+    ///   · 行驶耗电 driveKwh（里程上涨时的电量降幅）→ 百公里电耗只用它算；
+    ///   · 怠速耗电 idleKwh（车没动时的耗电：瞬时功耗积分优先，间隔断了退回电量降幅）→ 单独展示。
+    ///   总耗电 = 行驶 + 怠速，仍写回 `llbEcoKwh` 保持「耗电」格子和导出不变。
     private func handleEnergy(_ st: LLBStatus) {
         let store = Store.shared
         let day = Diary.ymd(Date())
         let mile = st.mileage.trimmingCharacters(in: .whitespacesAndNewlines)
         let kwhRaw = st.remainingEnergy.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 2.58：本帧车机采集时刻（秒），给怠速瞬时功耗积分算间隔用；解析不到记 0
+        let collectTS: Int64 = LLBStore.parseCollect(st.collectTime).map { Int64($0.timeIntervalSince1970) } ?? 0
+        let tsStr: String = collectTS > 0 ? String(collectTS) : ""
         if store.llbEcoDay != day {
+            // 2.60：先给上一天收尾 —— 把「昨天最后一次读数 → 本帧读数」之间的总里程差补记到昨天，
+            // 再开启今天、把本帧总里程立为今天的起点里程（llbEcoStartMile）。
+            closePreviousEnergyDay(prevDay: store.llbEcoDay,
+                                   prevMile: store.llbEcoLastMile,
+                                   prevKwh: store.llbEcoLastKwh,
+                                   prevTs: store.llbEcoLastTs,
+                                   curMile: mile, curKwh: kwhRaw, charging: st.isCharging)
             store.llbEcoDay = day
             store.llbEcoKm = "0"
             store.llbEcoKwh = "0"
+            store.llbEcoDriveKwh = "0"
+            store.llbEcoIdleKwh = "0"
+            store.llbEcoStartMile = mile
             store.llbEcoLastMile = mile
             store.llbEcoLastKwh = kwhRaw
-        } else if st.isCharging {
-            // 充电中剩余度数上涨 → 重设锚点，别把充进去的电算成耗电
-            store.llbEcoLastMile = mile
-            store.llbEcoLastKwh = kwhRaw
-        } else if let m = Double(mile), let k = Double(kwhRaw) {
-            let lm = Double(store.llbEcoLastMile.trimmingCharacters(in: .whitespacesAndNewlines))
-            let lk = Double(store.llbEcoLastKwh.trimmingCharacters(in: .whitespacesAndNewlines))
-            if let lmv = lm, let lkv = lk {
-                // 2.54：里程与耗电拆开分别累加。
-                // 电量下降就累加耗电（原地怠速/开空调车没动也算耗电），
-                // 里程上涨才累加里程。这样停车耗电不再被漏掉。
-                let dm = m >= lmv ? m - lmv : 0
-                let dk = k <= lkv ? lkv - k : 0
-                // 单帧读数抖动保护：里程一次跳 >100km 或电量一次掉 >20 度视为异常，忽略。
-                let safeM = dm <= 100
-                let safeK = dk <= 20
-                if safeM || safeK {
-                    let km = (Double(store.llbEcoKm) ?? 0) + (safeM ? dm : 0)
-                    let used = (Double(store.llbEcoKwh) ?? 0) + (safeK ? dk : 0)
-                    store.llbEcoKm = String(format: "%.1f", km)
-                    store.llbEcoKwh = String(format: "%.2f", used)
+            store.llbEcoLastTs = tsStr
+        } else {
+            // 2.58：从旧版本升级上来的当天数据 —— 已有总耗电但还没拆分，先整体算作行驶耗电
+            if store.llbEcoDriveKwh.isEmpty && store.llbEcoIdleKwh.isEmpty {
+                store.llbEcoDriveKwh = store.llbEcoKwh.isEmpty ? "0" : store.llbEcoKwh
+                store.llbEcoIdleKwh = "0"
+            }
+            var skipFrame = false
+            // 2.60：今天的起点里程还没立（llbEcoStartMile 为空）—— 两种情况：
+            //   a) rolloverIfNeeded 已提前把日期滚到今天：先给昨天收尾，再把本帧立为起点；本帧不再累加。
+            //   b) 2.60 升级当天（锚点本来就是今天的帧）：用「当前总里程 − 已累计里程」反推起点，本帧照常累加。
+            if store.llbEcoStartMile.isEmpty {
+                let anchorTS = Int64(store.llbEcoLastTs) ?? 0
+                let anchorToday = anchorTS > 0 && Diary.ymd(Date(timeIntervalSince1970: TimeInterval(anchorTS))) == day
+                if anchorToday {
+                    if let cm = Double(mile) {
+                        let acc = Double(store.llbEcoKm) ?? 0
+                        store.llbEcoStartMile = String(format: "%.1f", max(0, cm - acc))
+                    }
+                } else {
+                    let yDate = Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? Date()
+                    closePreviousEnergyDay(prevDay: Diary.ymd(yDate),
+                                           prevMile: store.llbEcoLastMile,
+                                           prevKwh: store.llbEcoLastKwh,
+                                           prevTs: store.llbEcoLastTs,
+                                           curMile: mile, curKwh: kwhRaw, charging: st.isCharging)
+                    store.llbEcoStartMile = mile
+                    store.llbEcoLastMile = mile
+                    store.llbEcoLastKwh = kwhRaw
+                    store.llbEcoLastTs = tsStr
+                    skipFrame = true
                 }
             }
-            store.llbEcoLastMile = mile
-            store.llbEcoLastKwh = kwhRaw
+            if !skipFrame {
+                if st.isCharging {
+                    // 充电中剩余度数上涨 → 重设锚点，别把充进去的电算成耗电/怠速
+                    store.llbEcoLastMile = mile
+                    store.llbEcoLastKwh = kwhRaw
+                    store.llbEcoLastTs = tsStr
+                } else if let m = Double(mile), let k = Double(kwhRaw) {
+                    let lm = Double(store.llbEcoLastMile.trimmingCharacters(in: .whitespacesAndNewlines))
+                    let lk = Double(store.llbEcoLastKwh.trimmingCharacters(in: .whitespacesAndNewlines))
+                    if let lmv = lm, let lkv = lk {
+                        // 2.54：里程与耗电拆开分别累加。
+                        // 2.58：耗电再按 dm 分流：dm > 0 记行驶耗电；dm == 0 记怠速耗电。
+                        let dm = m >= lmv ? m - lmv : 0
+                        let dk = k <= lkv ? lkv - k : 0
+                        // 单帧读数抖动保护：里程一次跳 >100km 或电量一次掉 >20 度视为异常，忽略。
+                        let safeM = dm <= 100
+                        let safeK = dk <= 20
+                        let km = (Double(store.llbEcoKm) ?? 0) + (safeM ? dm : 0)
+                        var drive = Double(store.llbEcoDriveKwh) ?? 0
+                        var idle = Double(store.llbEcoIdleKwh) ?? 0
+                        if dm > 0 {
+                            // 车在动：本段电量降幅全部算行驶耗电
+                            if safeM && safeK { drive += dk }
+                        } else if safeK {
+                            // 车没动：本段算怠速耗电（优先瞬时功耗积分）
+                            idle += idleEnergyThisFrame(st, deltaKwh: dk, nowTS: collectTS)
+                        }
+                        store.llbEcoKm = String(format: "%.1f", km)
+                        store.llbEcoDriveKwh = String(format: "%.3f", drive)
+                        store.llbEcoIdleKwh = String(format: "%.3f", idle)
+                        store.llbEcoKwh = String(format: "%.3f", drive + idle)
+                    }
+                    store.llbEcoLastMile = mile
+                    store.llbEcoLastKwh = kwhRaw
+                    store.llbEcoLastTs = tsStr
+                }
+            }
         }
         let km = Double(store.llbEcoKm) ?? 0
-        let used = Double(store.llbEcoKwh) ?? 0
-        if km >= 1 && used > 0 {
-            ecoText = String(format: "今日 %.0f km · 用电 %.1f 度 · 百公里 %.1f 度", km, used, used / km * 100)
+        let drive = Double(store.llbEcoDriveKwh) ?? 0
+        let idle = Double(store.llbEcoIdleKwh) ?? 0
+        let used = drive + idle
+        if km >= 1 && drive > 0 {
+            ecoText = String(format: "今日 %.0f km · 行驶 %.1f 度 · 怠速 %.1f 度 · 百公里 %.1f 度", km, drive, idle, drive / km * 100)
         } else if used > 0 {
             ecoText = String(format: "今日已用电 %.1f 度（行驶满 1 km 后显示百公里电耗）", used)
         } else {
@@ -6714,21 +6858,70 @@ final class LLBStore: ObservableObject {
             s.lng = Double(st.lng.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
             Store.shared.appendStatusSample(s)
         }
-        // 2.56：用剩余度数 ÷ SOC 反推电池额定容量（车机不直接返回额定容量字段）。
-        estimateCapacity(st)
     }
 
-    /// 2.56：反推电池额定容量 = 剩余度数 ÷ (SOC/100)，落到 Store 供 UI 显示。
-    /// SOC 在 5%~95% 之间才可信：过低/过高（接近空/满）时车机 SOC 精度差，除法误差会被放大。
-    /// 反推出的容量加一个合理护栏（10~80 度），超出视为异常读数，丢弃不落盘。
-    private func estimateCapacity(_ st: LLBStatus) {
+    /// 2.60：跨天收尾 —— 把「上一统计日最后一次读数 → 本帧读数」之间的总里程差补记到上一日归档。
+    /// 只在「上一统计日正好是昨天」且「上一帧采集时间也在昨天」时补记：
+    /// 隔了多天不知道是哪天跑的，不补；锚点不是昨天的帧，说明中间有更早的断档，也不补。
+    /// 里程差 0 < gap ≤ 100 km 才采信；若电量也同步干净地降了（未充电、0 < 降幅 ≤ 20 度），
+    /// 把这一段耗电按行驶耗电一起补进去，保证昨天归档的「里程 / 耗电 / 百公里」自洽。
+    /// 同时把昨天的总里程快照更新为本帧读数，让历史轨迹页的相邻快照差也对齐。
+    private func closePreviousEnergyDay(prevDay: String, prevMile: String, prevKwh: String,
+                                        prevTs: String, curMile: String, curKwh: String,
+                                        charging: Bool) {
+        guard !prevDay.isEmpty else { return }
         let store = Store.shared
-        let kwh = Double(st.remainingEnergy.trimmingCharacters(in: .whitespacesAndNewlines))
-        let soc = Double(st.soc.trimmingCharacters(in: .whitespacesAndNewlines))
-        guard let k = kwh, let s = soc, k > 0, s >= 5, s <= 95 else { return }
-        let cap = k / (s / 100.0)
-        guard cap >= 10 && cap <= 80 else { return }
-        store.llbBatteryCapacity = String(format: "%.1f", cap)
+        let yDate = Calendar.current.date(byAdding: .day, value: -1, to: Date()) ?? Date()
+        guard prevDay == Diary.ymd(yDate) else { return }
+        // 上一帧必须是昨天采到的（否则中间断了好几天，差值不能算在昨天头上）
+        if let ts = Int64(prevTs), ts > 0,
+           Diary.ymd(Date(timeIntervalSince1970: TimeInterval(ts))) != prevDay { return }
+        guard let pm = Double(prevMile.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let cm = Double(curMile.trimmingCharacters(in: .whitespacesAndNewlines)),
+              cm > pm, cm - pm <= 100 else { return }
+        let gap = cm - pm
+        // 1) 昨天最后一次读数可能是出发前的旧值 —— 把昨天的总里程快照更新为本帧读数
+        store.upsertMileageSnapshot(MileageSnapshot(day: prevDay, odo: cm))
+        // 2) 昨天归档：补里程 + 可确定的耗电
+        var history = store.loadEnergyHistory()
+        guard let idx = history.firstIndex(where: { $0.day == prevDay }) else {
+            energyHistory = store.loadEnergyHistory()
+            return
+        }
+        var rec = history[idx]
+        rec.km += gap
+        if !charging,
+           let pk = Double(prevKwh.trimmingCharacters(in: .whitespacesAndNewlines)),
+           let ck = Double(curKwh.trimmingCharacters(in: .whitespacesAndNewlines)),
+           pk > ck, pk - ck <= 20 {
+            let dk = pk - ck
+            // 有拆分数据：这段里程是车在动时跑出来的 → 记行驶耗电；老数据只有总耗电 → 只补总耗电
+            if rec.driveKwh > 0 || rec.idleKwh > 0 { rec.driveKwh += dk }
+            rec.usedKwh += dk
+        }
+        history[idx] = rec
+        store.saveEnergyHistory(history)
+        energyHistory = store.loadEnergyHistory()
+    }
+
+    /// 2.58：怠速耗电（度）—— 车没动且没充电的这一帧，耗了多少电。
+    /// 优先走「瞬时接口」积分：功率(kW) = 电压(V) × |电流(A)| ÷ 1000，
+    /// 再 × 本帧与上一帧的采集时间间隔(秒) ÷ 3600 得度数。
+    /// 只在「采集时间连续推进（2~120 秒）、电压 ≥ 100V、|电流| ≥ 0.5A」时采信 ——
+    /// 比剩余电量 0.1 度一档的降幅精细得多，短时间怠速开空调也能立刻累积出来。
+    /// 间隔太长（App 退后台 / 轮询断档）或读数缺失时，退回本帧剩余电量降幅 `deltaKwh` 兜底。
+    /// 单帧积分护栏 0~2 度（120 秒内正常怠速不可能超过 2 度），超出视为异常读数。
+    private func idleEnergyThisFrame(_ st: LLBStatus, deltaKwh: Double, nowTS: Int64) -> Double {
+        let prevTS = Int64(Store.shared.llbEcoLastTs) ?? 0
+        guard prevTS > 0, nowTS > prevTS else { return deltaKwh }
+        let dt = nowTS - prevTS
+        guard dt >= 2 && dt <= 120 else { return deltaKwh }
+        let v = Double(st.voltage.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        let i = Double(st.current.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0
+        guard v >= 100, abs(i) >= 0.5 else { return deltaKwh }
+        let kwh = v * abs(i) / 1000.0 * Double(dt) / 3600.0
+        guard kwh > 0 && kwh <= 2.0 else { return deltaKwh }
+        return kwh
     }
 
     /// 2.53：跨天归零 —— 打开能耗页时主动调用，避免「今天」还挂着昨天的残留累计。
@@ -6743,6 +6936,11 @@ final class LLBStore: ObservableObject {
             store.llbEcoDay = day
             store.llbEcoKm = "0"
             store.llbEcoKwh = "0"
+            store.llbEcoDriveKwh = "0"
+            store.llbEcoIdleKwh = "0"
+            // 2.60：今天起点里程还没立 —— 清空它（并保留上一帧的锚点/时间戳），
+            // 等下一帧 handleEnergy 先给昨天收尾、再立今天起点。
+            store.llbEcoStartMile = ""
             changed = true
         }
         if store.energyChargeDay != day {
@@ -6775,11 +6973,11 @@ final class LLBStore: ObservableObject {
 
         // 一、每日能耗汇总
         out.append("【每日能耗汇总】")
-        out.append("日期,行驶里程(km),耗电(度),充电度数(度),充电费用(元),百公里电耗(度)")
+        out.append("日期,行驶里程(km),耗电(度),充电度数(度),充电费用(元),百公里电耗(度),行驶耗电(度),怠速耗电(度)")
         for e in energy {
             let per = e.per100km.map { String(format: "%.2f", $0) } ?? ""
-            out.append(String(format: "%@,%.1f,%.2f,%.2f,%.2f,%@",
-                              e.day, e.km, e.usedKwh, e.chargedKwh, e.chargedCost, per))
+            out.append(String(format: "%@,%.1f,%.2f,%.2f,%.2f,%@,%.2f,%.2f",
+                              e.day, e.km, e.usedKwh, e.chargedKwh, e.chargedCost, per, e.driveKwh, e.idleKwh))
         }
         out.append("")
 
@@ -6827,9 +7025,12 @@ final class LLBStore: ObservableObject {
         let day = Diary.ymd(Date())
         let km = Double(store.llbEcoKm) ?? 0
         let used = Double(store.llbEcoKwh) ?? 0
+        let drive = Double(store.llbEcoDriveKwh) ?? 0
+        let idle = Double(store.llbEcoIdleKwh) ?? 0
         let charged = Double(store.energyChargeDayKwh) ?? 0
         let cost = Double(store.energyChargeDayCost) ?? 0
-        let rec = EnergyDay(day: day, km: km, usedKwh: used, chargedKwh: charged, chargedCost: cost)
+        let rec = EnergyDay(day: day, km: km, usedKwh: used, chargedKwh: charged, chargedCost: cost,
+                            driveKwh: drive, idleKwh: idle)
         store.upsertEnergyDay(rec)
         energyHistory = store.loadEnergyHistory()
     }
@@ -7921,7 +8122,7 @@ final class AutoEngine: NSObject, ObservableObject {
     /// 参与了编译，界面上才会跟着变。
     ///
     /// 每次改源码就换一个值，装完瞄一眼底部就知道装的是哪一次构建。
-    static let buildTag = "b2d7e8"
+    static let buildTag = "b2e3a7"
 
     let ble = BleCentral()
     let api = CarAPI()
@@ -14991,7 +15192,7 @@ struct LLBSlotEditView: View {
 struct LLBItem {
     let label: String
     let unit: String
-    /// 0 健康度 1 剩余度数 2 插枪 3 电池温 4 电机温 5 控制器温 6 小电瓶压 7 当前压 8 当前流 9 额定容量
+    /// 0 健康度 1 剩余度数 2 插枪 3 电池温 4 电机温 5 控制器温 6 小电瓶压 7 当前压 8 当前流
     let kind: Int
 
     static let all: [LLBItem] = [
@@ -15003,8 +15204,7 @@ struct LLBItem {
         LLBItem(label: "控制器温度", unit: "℃", kind: 5),
         LLBItem(label: "小电瓶电压", unit: "V", kind: 6),
         LLBItem(label: "当前电压", unit: "V", kind: 7),
-        LLBItem(label: "当前电流", unit: "A", kind: 8),
-        LLBItem(label: "额定容量", unit: "度", kind: 9)
+        LLBItem(label: "当前电流", unit: "A", kind: 8)
     ]
 }
 
@@ -15046,10 +15246,6 @@ struct LLBStatCell: View {
         case 7: return LLBStatCell.num(st.voltage, decimals: 1)
         // 1.95：接口电流带方向符号（负=充入/回充，正=放电输出），格子里只显示大小，避免「-74.6 A」误解
         case 8: return LLBStatCell.mag(st.current, decimals: 1)
-        // 2.56：额定容量由「剩余度数 ÷ SOC」反推，存 Store，车机接口不直接返回。
-        case 9:
-            let c = Store.shared.llbBatteryCapacity.trimmingCharacters(in: .whitespacesAndNewlines)
-            return c.isEmpty ? "—" : c
         default: return "—"
         }
     }
@@ -15346,7 +15542,7 @@ struct LLBGrid9: View {
     var spacing: CGFloat = 14
     var colSpacing: CGFloat = 10
 
-    /// 2.56：把 LLBItem.all 按每行 3 格分块，额定容量（第 10 项）落在最后一行靠左。
+    /// 2.56：把 LLBItem.all 按每行 3 格分块（2.59 删掉额定容量后共 9 项，正好 3 行 × 3 列）。
     private var rows: [[LLBItem]] {
         let items = LLBItem.all
         var out: [[LLBItem]] = []
@@ -20477,6 +20673,8 @@ struct EnergyView: View {
     @State private var showExport = false
     /// 2.53：无数据可导出的提示
     @State private var showNoExport = false
+    /// 2.58：点「百公里电耗」格子切换成「怠速能耗」
+    @State private var showIdle = false
 
     enum Span: String, CaseIterable, Identifiable {
         case week = "本周"
@@ -20505,6 +20703,7 @@ struct EnergyView: View {
                     todayBlock
                     Rectangle().fill(UI.line).frame(height: 1).padding(.vertical, 18)
                     summaryBlock
+                    dataBlock
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 30)
@@ -20513,25 +20712,10 @@ struct EnergyView: View {
             .navigationTitle("能耗统计")
             .navigationBarTitleDisplayMode(.inline)
             .navigationBarItems(trailing:
-                HStack(spacing: 16) {
-                    // 2.53：导出能耗 + 充电数据（CSV）
-                    Button(action: doExport) {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 14, weight: .medium))
-                            .foregroundColor(UI.accent)
-                    }
-                    // 2.53：清空能耗历史（只留今天）
-                    if history.count > 1 {
-                        Button(action: { showClearEnergy = true }) {
-                            Text("清空历史")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundColor(UI.bad)
-                        }
-                    }
-                    Button("关闭") { pm.wrappedValue.dismiss() }
-                        .font(.system(size: 14))
-                        .foregroundColor(UI.accent)
-                }
+                // 2.63：导航栏只留「关闭」，导出与清空历史沉到页尾的数据操作区
+                Button("关闭") { pm.wrappedValue.dismiss() }
+                    .font(.system(size: 14))
+                    .foregroundColor(UI.accent)
             )
         }
         .navigationViewStyle(.stack)
@@ -20650,8 +20834,20 @@ struct EnergyView: View {
                 energyCell(title: "充电费用", value: todayCost, unit: "元", color: UI.orange)
             }
             HStack(spacing: 10) {
-                energyCell(title: "百公里电耗", value: todayPer100, unit: "度", color: UI.orange)
-                energyCell(title: "每公里花费", value: todayPerKm, unit: "元", color: UI.accent)
+                // 2.58：百公里电耗 / 怠速能耗 共用一个格子，点一下来回切换
+                Button(action: { showIdle.toggle() }) {
+                    energyCell(title: showIdle ? "怠速能耗" : "百公里电耗",
+                               value: showIdle ? todayIdle : todayPer100,
+                               unit: "度",
+                               color: showIdle ? UI.warn : UI.orange,
+                               showsSwitch: true)
+                }
+                .buttonStyle(.plain)
+                // 2.62：右侧格子跟着切换 —— 百公里电耗 ↔ 每公里花费；怠速能耗 ↔ 怠速花费
+                energyCell(title: showIdle ? "怠速花费" : "每公里花费",
+                           value: showIdle ? todayIdleCost : todayPerKm,
+                           unit: "元",
+                           color: showIdle ? UI.warn : UI.accent)
             }
         }
     }
@@ -20681,6 +20877,11 @@ struct EnergyView: View {
         guard let t = today, let p = t.per100km else { return "—" }
         return String(format: "%.1f", p)
     }
+    /// 2.58：今日怠速能耗（度）—— 车没动时耗掉的电，点「百公里电耗」格子切换显示。
+    private var todayIdle: String {
+        guard let t = today, t.idleKwh > 0 else { return "—" }
+        return String(format: "%.2f", t.idleKwh)
+    }
     /// 每公里花费 = 百公里电耗 ÷ 100 × 平均电价。
     /// 2.54：平均电价由「全部充电记录累计费用 ÷ 累计充入度数」自动算出（真实电价），
     /// 不再用「当日费用 ÷ 里程」（那个公式语义错误，且当日费用是脏数据）。
@@ -20688,11 +20889,17 @@ struct EnergyView: View {
         guard let t = today, let per = t.per100km, let price = averagePricePerKwh else { return "—" }
         return String(format: "%.3f", per / 100 * price)
     }
+    /// 2.62：今日怠速花费（元）= 今日怠速耗电 × 平均电价，和「怠速能耗」格子配对显示。
+    private var todayIdleCost: String {
+        guard let t = today, t.idleKwh > 0, let price = averagePricePerKwh else { return "—" }
+        return String(format: "%.2f", t.idleKwh * price)
+    }
 
     /// 2.55：电价动态联动 —— 累计充电费用 ÷ 累计充入度数（真实电价）。
     /// 每充一次电（充电记录里 cost/gainedKwh 自动算），这个电价就跟着更新。
-    /// 还没有充电记录（或费用全为 0）时，用初始种子 0.70 元/度
-    /// （≈ 你这辆车 23 度电 16 块的均价），保证一开始就有合理值。
+    /// 还没有充电记录（或费用全为 0）时，用初始种子 0.65 元/度
+    /// 2.61：按实车数据定标 —— 20.7 度 ≈ 13.455 元（13.455 ÷ 20.7 = 0.65）。
+    /// 一旦有真实充电记录（费用 > 0），立刻改用「累计费用 ÷ 累计度数」。
     private var averagePricePerKwh: Double? {
         let records = llb.chargeRecords.filter { $0.gainedKwh > 0 }
         let totalKwh = records.reduce(0) { $0 + $1.gainedKwh }
@@ -20700,14 +20907,23 @@ struct EnergyView: View {
         if totalKwh > 0 && totalCost > 0 {
             return totalCost / totalKwh
         }
-        return 0.70  // 初始种子：23 度 ≈ 16 块
+        return 0.65  // 初始种子：13.455 元 / 20.7 度
     }
 
-    private func energyCell(title: String, value: String, unit: String, color: Color) -> some View {
+    private func energyCell(title: String, value: String, unit: String, color: Color, showsSwitch: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text(title)
-                .font(.system(size: 12))
-                .foregroundColor(UI.dim)
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(.system(size: 12))
+                    .foregroundColor(UI.dim)
+                Spacer()
+                if showsSwitch {
+                    // 2.58：提示这个格子可点击切换（百公里电耗 ⇄ 怠速能耗）
+                    Image(systemName: "arrow.left.arrow.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundColor(UI.dim)
+                }
+            }
             HStack(alignment: .firstTextBaseline, spacing: 3) {
                 Text(value)
                     .font(.system(size: 24, weight: .semibold, design: .rounded))
@@ -20835,6 +21051,58 @@ struct EnergyView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .stroke(UI.line, lineWidth: 1)
         )
+    }
+
+    /// 2.63：页尾数据操作区 —— 导出与清空历史从导航栏沉到这里。
+    /// 导出常驻（淡蓝底蓝字）；清空历史是破坏性操作，浅灰底红字、更沉一档，
+    /// 且只有存在多天历史（history.count > 1）时才渲染，没有历史可清就不显示。
+    private var dataBlock: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Button(action: {
+                    Haptic.tap()
+                    doExport()
+                }) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("导出 CSV")
+                            .font(.system(size: 14, weight: .semibold))
+                    }
+                    .foregroundColor(UI.accent)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 42)
+                    .background(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .fill(UI.accent.opacity(0.08))
+                    )
+                }
+                .buttonStyle(PressableStyle())
+
+                if history.count > 1 {
+                    Button(action: {
+                        Haptic.tap()
+                        showClearEnergy = true
+                    }) {
+                        Text("清空历史")
+                            .font(.system(size: 14, weight: .medium))
+                            .foregroundColor(UI.bad)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
+                            .background(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .fill(UI.cardHi)
+                            )
+                    }
+                    .buttonStyle(PressableStyle())
+                }
+            }
+            Text("导出包含每日能耗、充电记录、车辆快照与总里程")
+                .font(.system(size: 11))
+                .foregroundColor(UI.dim)
+                .frame(maxWidth: .infinity, alignment: .center)
+        }
+        .padding(.top, 22)
     }
 
     /// 按当前汇总区间筛出记录（含今日）。自定义时段走采样点还原。
